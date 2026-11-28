@@ -89,6 +89,10 @@ if os.environ.get("WARO_E2E_MODEL", "").lower() == "zones":
         f"Traffic__RobotFootprints__E2E-{RUN}-R2__WidthMeters": "0.24",
         f"Traffic__RobotFootprints__E2E-{RUN}-R2__CenterOffsetMeters": "0.0",
     }
+    # Never two robots in one corridor. Two robots stopped close together may share a yard / slot / bay edge (the body
+    # gap is checked on its own, every tick).
+    _traffic_codes = {f"zone:{z['code']}" for z in TRAFFIC_ZONES if str(z.get("kind")).lower() == "transit"}
+    base.CONFLICT_RESOURCE = lambda rid: rid in _traffic_codes
 
 _staff_handovers = base.Watch.staff
 

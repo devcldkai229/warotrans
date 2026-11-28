@@ -47,6 +47,8 @@ SPEED = {"R1": 0.35, "R2": 0.30}  # RBT-001 / RBT-002 cruise
 BODY = (0.32, 0.26)  # length, width (manifest footprint)
 PATHS = MapPaths(BUNDLE)
 ROBOTS: list[SimRobot] = []
+# Which resources two robots may never hold at once (None: all of them). Set by harnesses of the "Zones" model.
+CONFLICT_RESOURCE = None
 WAIT_POINT_CODES = {"EP-WAIT"}  # V013: "Wait" (EP-WAIT*, EP-QUEUE*, EP-RECOVERY*, names with wait/queue/recovery)
 
 
@@ -271,6 +273,8 @@ class Watch:
                 except Exception:
                     continue
                 for r in snap["resources"]:
+                    if CONFLICT_RESOURCE is not None and not CONFLICT_RESOURCE(r["resourceId"]):
+                        continue  # "Zones" traffic: cells / single-occupancy ids are only the gate's permit
                     self.max_holders = max(self.max_holders, len(r["holders"]))
                     if len(r["holders"]) > r["capacity"]:
                         self.capacity_breaches.append(f"{r['resourceId']}: {r['holders']}")
