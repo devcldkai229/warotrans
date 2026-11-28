@@ -149,7 +149,7 @@ controller_server:
       use_cost_regulated_linear_velocity_scaling: true
       cost_scaling_dist: 0.4
       cost_scaling_gain: 1.0
-      inflation_cost_scaling_factor: 4.0   # must equal the costmaps' cost_scaling_factor
+      inflation_cost_scaling_factor: 6.0   # must equal the costmaps' cost_scaling_factor
       # Slow earlier on tight curves (warehouse 90°); still above crawl min_speed
       regulated_linear_scaling_min_radius: 0.9
       regulated_linear_scaling_min_speed: 0.05
@@ -186,7 +186,7 @@ controller_server:
       use_cost_regulated_linear_velocity_scaling: true
       cost_scaling_dist: 0.4
       cost_scaling_gain: 1.0
-      inflation_cost_scaling_factor: 4.0
+      inflation_cost_scaling_factor: 6.0
       regulated_linear_scaling_min_radius: 0.9
       regulated_linear_scaling_min_speed: 0.05
       use_fixed_curvature_lookahead: true   # needed by interpolate_curvature_after_goal (below)
@@ -220,7 +220,7 @@ controller_server:
       max_allowed_time_to_collision_up_to_carrot: 1.0
       use_regulated_linear_velocity_scaling: false
       use_cost_regulated_linear_velocity_scaling: false
-      inflation_cost_scaling_factor: 4.0
+      inflation_cost_scaling_factor: 6.0
       regulated_linear_scaling_min_radius: 0.9
       regulated_linear_scaling_min_speed: 0.05
       use_fixed_curvature_lookahead: true
@@ -249,7 +249,7 @@ controller_server:
       max_allowed_time_to_collision_up_to_carrot: 1.0
       use_regulated_linear_velocity_scaling: false
       use_cost_regulated_linear_velocity_scaling: false
-      inflation_cost_scaling_factor: 4.0
+      inflation_cost_scaling_factor: 6.0
       regulated_linear_scaling_min_radius: 0.9
       regulated_linear_scaling_min_speed: 0.03
       use_fixed_curvature_lookahead: false
@@ -416,8 +416,8 @@ local_costmap:
         # at T-junctions (RPP "collision ahead" → FollowPath fails → recovery loop). 0.35 / 4.0
         # keeps paths in the middle of the aisle; aisles of 0.55–0.9 m stay passable
         # (centre-line cost ≈ 130 < inscribed 253). Must match RPP inflation_cost_scaling_factor.
-        cost_scaling_factor: 4.0
-        inflation_radius: 0.35
+        cost_scaling_factor: 6.0
+        inflation_radius: 0.25  # 2026-11-28: was 0.35 (lane 0.6 m, robot ~0.26 m wide)
       keepout_filter:
         plugin: "nav2_costmap_2d::KeepoutFilter"
         enabled: false
@@ -466,8 +466,8 @@ global_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         # Same as local (see the local costmap note): path centred in the aisle.
-        cost_scaling_factor: 4.0
-        inflation_radius: 0.35
+        cost_scaling_factor: 6.0
+        inflation_radius: 0.25  # 2026-11-28: was 0.35 (lane 0.6 m, robot ~0.26 m wide)
       keepout_filter:
         plugin: "nav2_costmap_2d::KeepoutFilter"
         enabled: false

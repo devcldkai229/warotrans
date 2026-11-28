@@ -1,5 +1,5 @@
 {
- "note": "MAP-ONE-V029 zone partition, lab 2026-11-26 (Host Traffic:SemanticResourceModel=Zones). One robot per zone; slots override the yard/bay they sit in. Host-only: not in the bundle fingerprint.",
+ "note": "MAP-ONE-V029 zone partition, lab 2026-11-26 (Host Traffic:SemanticResourceModel=Zones). One robot per zone; slots override the yard/bay they sit in. Host-only: not in the bundle fingerprint. 2026-11-28: ZONE-EAST split into EAST-N / EAST-S (the two strips left beside the slots); NORTH/OUTBOUND edge at x=3.82 (RBT-001 at EP-OUTBOUND).",
  "zones": [
   {
    "code": "ZONE-INBOUND",
@@ -77,11 +77,11 @@
       1.85
      ],
      [
-      3.89,
+      3.82,
       1.85
      ],
      [
-      3.89,
+      3.82,
       3.05
      ],
      [
@@ -103,7 +103,7 @@
    "rings": [
     [
      [
-      3.89,
+      3.82,
       1.83
      ],
      [
@@ -115,11 +115,11 @@
       3.05
      ],
      [
-      3.89,
+      3.82,
       3.05
      ],
      [
-      3.89,
+      3.82,
       1.83
      ]
     ]
@@ -322,8 +322,40 @@
    "endpointCodes": []
   },
   {
-   "code": "ZONE-EAST",
+   "code": "ZONE-EAST-N",
    "kind": "Yard",
+   "queueEndpointCodes": [],
+   "endpointCodes": [],
+   "rings": [
+    [
+     [
+      3.17,
+      0.02
+     ],
+     [
+      3.85,
+      0.02
+     ],
+     [
+      3.85,
+      0.77
+     ],
+     [
+      3.17,
+      0.77
+     ],
+     [
+      3.17,
+      0.02
+     ]
+    ]
+   ]
+  },
+  {
+   "code": "ZONE-EAST-S",
+   "kind": "Yard",
+   "queueEndpointCodes": [],
+   "endpointCodes": [],
    "rings": [
     [
      [
@@ -331,25 +363,23 @@
       -1.6
      ],
      [
-      4.75,
+      3.85,
       -1.6
      ],
      [
-      4.75,
-      0.77
+      3.85,
+      -0.65
      ],
      [
       3.17,
-      0.77
+      -0.65
      ],
      [
       3.17,
       -1.6
      ]
     ]
-   ],
-   "queueEndpointCodes": [],
-   "endpointCodes": []
+   ]
   },
   {
    "code": "ZONE-PARKING-A",

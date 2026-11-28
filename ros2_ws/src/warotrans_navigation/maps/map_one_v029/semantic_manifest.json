@@ -21,7 +21,7 @@
   "target": "real_robot",
   "sourceSnapshot": "snap_v029",
   "exportedAt": "2026-11-26T09:08:15.363158+00:00",
-  "semanticMapFingerprint": "eeb928f51be6861a396e8c8b2e7a9108d2626cec792335f8edcf8f7bd1910fb3",
+  "semanticMapFingerprint": "7147240197e6f9489df96ccfbe2c05ba6a8bb879fb58e10b31130205e9879557",
   "plannerId": "warotrans_lane_planner::LaneAwareNavfn",
   "stage": 2,
   "policies": {
@@ -34,5 +34,11 @@
     "single_occupancy": "single_occupancy.json",
     "traffic_zones": "traffic_zones.json"
   },
-  "note": "Stage-2 fingerprint includes lanes/zones/endpoints/yaw; SINGLE_OCCUPANCY not enforced"
+  "note": "Stage-2 fingerprint includes lanes/zones/endpoints/yaw; SINGLE_OCCUPANCY not enforced",
+  "keepoutPlanningInflateM": 0.2,
+  "keepoutPlanningMaskSha256": "a47bf868825433cc149c49e418d6458f97a2baf6ebb01abedcd7c671c7a4d2c4",
+  "fingerprintDerivedFrom": {
+    "fingerprint": "eeb928f51be6861a396e8c8b2e7a9108d2626cec792335f8edcf8f7bd1910fb3",
+    "change": "keepout_planning inflate 0.25 -> 0.2 (2026-11-28)"
+  }
 }

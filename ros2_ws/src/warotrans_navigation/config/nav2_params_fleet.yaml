@@ -8,7 +8,10 @@
 global_costmap:
   global_costmap:
     ros__parameters:
-      plugins: ["static_layer", "obstacle_layer", "fleet_layer", "inflation_layer"]
+      # 2026-11-28: the planner sees the map only. The Host keeps the two robots apart (zones); LiDAR marks of the
+      # other robot and stale ghosts bent /plan, and with it the zones a robot asked for. Avoidance stays local:
+      # local costmap (obstacle + fleet_layer), collision monitor, gate.
+      plugins: ["static_layer", "inflation_layer"]
       fleet_layer:
         plugin: "warotrans_fleet_layer::FleetLayer"
         enabled: true
