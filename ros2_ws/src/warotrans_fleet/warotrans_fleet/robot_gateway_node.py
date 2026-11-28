@@ -894,6 +894,79 @@ class RobotGatewayNode(Node):
         if self._mapping_enabled:
             self._register_mapping(router)
         self._register_system_actions(router)
+        if self._semantic_client is not None:
+            self._register_step_back(router)
+
+    def _register_step_back(self, router) -> None:
+        """STEP_BACK (Zones traffic): back straight off inside a grant for the reverse line, through the guarded BackUp."""
+        from nav2_msgs.action import BackUp
+        from rclpy.action import ActionClient
+
+        from warotrans_fleet.control_command_handlers import StepBackCommandHandler
+
+        self._step_back_client = ActionClient(self, BackUp, "guarded_backup")
+
+        def propose(poses, command_id: str) -> None:
+            client = self._semantic_client
+            if client is not None:
+                client.on_plan(poses, goal=poses[-1], command_id=command_id)
+
+        def grant_ready(command_id: str) -> bool:
+            client = self._semantic_client
+            grant = None if client is None else client.grant
+            return grant is not None and grant.command_id == command_id and client.is_grant_valid()
+
+        def finish(command_id: str) -> None:
+            client = self._semantic_client
+            if client is not None:
+                client.on_command_finished(command_id)
+
+        self._step_back = StepBackCommandHandler(
+            held=lambda: self._motion_hold.held,
+            busy=lambda: self._motion_busy() or self._mapping_active(),
+            pose=self._traffic_pose,
+            propose=propose,
+            grant_ready=grant_ready,
+            backup=self._guarded_backup_blocking,
+            finish=finish,
+            log=self.get_logger(),
+        )
+        router.register(self._step_back)
+        self.get_logger().info("STEP_BACK ready (guarded_backup, pieces of 0.10 m)")
+
+    def _guarded_backup_blocking(self, distance: float, speed: float) -> Optional[str]:
+        """One guarded BackUp from a worker thread (the executor keeps spinning): None when it succeeded, else why not."""
+        import threading as _threading
+
+        from builtin_interfaces.msg import Duration
+        from nav2_msgs.action import BackUp
+
+        client = self._step_back_client
+        if not client.wait_for_server(timeout_sec=2.0):
+            return "GUARDED_BACKUP_UNAVAILABLE"
+        goal = BackUp.Goal()
+        goal.target.x = float(distance)
+        goal.speed = float(speed)
+        allowance = distance / max(speed, 0.01) + 4.0
+        goal.time_allowance = Duration(sec=int(allowance), nanosec=0)
+
+        def wait(future, timeout: float) -> bool:
+            event = _threading.Event()
+            future.add_done_callback(lambda _f: event.set())
+            return event.wait(timeout) and future.done()
+
+        sent = client.send_goal_async(goal)
+        if not wait(sent, 3.0):
+            return "GUARDED_BACKUP_NO_ANSWER"
+        handle = sent.result()
+        if handle is None or not handle.accepted:
+            return "GUARDED_BACKUP_REFUSED"
+        done = handle.get_result_async()
+        if not wait(done, allowance + 3.0):
+            handle.cancel_goal_async()
+            return "GUARDED_BACKUP_TIMEOUT"
+        status = done.result().status
+        return None if status == 4 else f"GUARDED_BACKUP_STATUS_{status}"
 
     def _register_system_actions(self, router) -> None:
         from warotrans_fleet.system_actions import SystemActionHandler, parse_action_list
@@ -1022,7 +1095,12 @@ class RobotGatewayNode(Node):
         )
 
     def _motion_busy(self) -> bool:
-        return self._commands.move.active_command_id is not None or self._nav_tracker.has_active_goal
+        step_back = getattr(self, "_step_back", None)
+        return (
+            self._commands.move.active_command_id is not None
+            or self._nav_tracker.has_active_goal
+            or (step_back is not None and step_back.active is not None)
+        )
 
     def _mapping_active(self) -> bool:
         return self._mapping is not None and self._mapping.active

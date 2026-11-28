@@ -141,3 +141,83 @@ def test_the_real_move_handler_refuses_while_held_and_halt_cancels_its_goal():
     refused = h.recorder.acks[-1]
     assert refused["commandId"] == "33333333-3333-3333-3333-333333333333"
     assert refused["accepted"] is False and refused["reasonCode"] == "MOTION_HELD"
+
+
+# ---- STEP_BACK (Zones traffic, lab 2026-11-28) ----
+
+from warotrans_fleet.control_command_handlers import StepBackCommandHandler, step_back_poses  # noqa: E402
+
+
+def _step_back_setup(*, granted=True, refuse_piece=None, held=False):
+    rec = Recorder()
+    router = CommandRouter(robot_code=ROBOT, publisher=rec, log=logging.getLogger("t"))
+    calls = {"proposed": [], "pieces": [], "finished": [], "now": 0.0}
+
+    def backup(distance, speed):
+        calls["pieces"].append(round(distance, 3))
+        return "REAR_NOT_CLEAR" if refuse_piece is not None and len(calls["pieces"]) == refuse_piece else None
+
+    def sleep(dt):
+        calls["now"] += dt
+
+    handler = StepBackCommandHandler(
+        held=lambda: held,
+        busy=lambda: False,
+        pose=lambda: (1.0, 0.0, 0.0),
+        propose=lambda poses, cid: calls["proposed"].append((poses, cid)),
+        grant_ready=lambda cid: granted,
+        backup=backup,
+        finish=lambda cid: calls["finished"].append(cid),
+        log=logging.getLogger("t"),
+        grant_timeout_sec=2.0,
+        sleep=sleep,
+        monotonic=lambda: calls["now"],
+        run_async=lambda fn: fn(),
+    )
+    router.register(handler)
+    return rec, router, calls, handler
+
+
+def test_step_back_proposes_the_reverse_line_then_backs_off_in_guarded_pieces():
+    rec, router, calls, handler = _step_back_setup()
+    router.handle_message(_body("sb-1", "STEP_BACK", {"distanceM": 0.30, "speedMps": 0.08}))
+
+    poses, cid = calls["proposed"][0]
+    assert cid == "sb-1"
+    assert poses[0] == (1.0, 0.0, 0.0) and abs(poses[-1][0] - 0.70) < 1e-9 and all(p[2] == 0.0 for p in poses)
+    assert calls["pieces"] == [0.1, 0.1, 0.1]
+    assert calls["finished"] == ["sb-1"] and handler.active is None
+    result = rec.results[-1]
+    assert result["outcome"] == "SUCCEEDED" and result["result"]["distanceM"] == 0.3
+
+
+def test_step_back_without_a_grant_does_not_move_and_fails():
+    rec, router, calls, _ = _step_back_setup(granted=False)
+    router.handle_message(_body("sb-2", "STEP_BACK", {"distanceM": 0.30}))
+    assert calls["pieces"] == []
+    assert rec.results[-1]["outcome"] == "FAILED" and rec.results[-1]["errorCode"] == "TRAFFIC_NOT_GRANTED"
+    assert calls["finished"] == ["sb-2"]
+
+
+def test_step_back_stops_at_the_first_refused_piece_and_reports_how_far_it_got():
+    rec, router, calls, _ = _step_back_setup(refuse_piece=2)
+    router.handle_message(_body("sb-3", "STEP_BACK", {"distanceM": 0.30}))
+    assert calls["pieces"] == [0.1, 0.1]
+    result = rec.results[-1]
+    assert result["outcome"] == "SUCCEEDED"
+    assert result["result"]["distanceM"] == 0.1 and result["result"]["stoppedBy"] == "REAR_NOT_CLEAR"
+
+
+def test_step_back_is_refused_while_motion_is_held_or_the_distance_is_out_of_range():
+    rec, router, calls, _ = _step_back_setup(held=True)
+    router.handle_message(_body("sb-4", "STEP_BACK", {"distanceM": 0.30}))
+    assert rec.acks[-1]["accepted"] is False and rec.acks[-1]["reasonCode"] == "BUSY"
+    rec, router, calls, _ = _step_back_setup()
+    router.handle_message(_body("sb-5", "STEP_BACK", {"distanceM": 0.9}))
+    assert rec.acks[-1]["accepted"] is False and rec.acks[-1]["reasonCode"] == "INVALID_PAYLOAD"
+    assert calls["proposed"] == []
+
+
+def test_step_back_poses_follow_the_heading_backwards():
+    poses = step_back_poses((0.0, 0.0, 1.5707963267948966), 0.2)
+    assert abs(poses[-1][0]) < 1e-9 and abs(poses[-1][1] + 0.2) < 1e-9

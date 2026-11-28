@@ -744,3 +744,22 @@ def test_cells_around_the_goal_are_held_until_the_command_ends():
     # Corrected 0.18 m back from the goal (the SHELF-A arrival): still inside what it holds.
     assert not (goal_cells & client.released_resources)
     assert client.tick((PATH[-1][0] - 0.18, 0.0, 0.0)) is True
+
+
+def test_the_body_rectangle_is_checked_at_the_centre_offset_ahead_of_the_pose():
+    from warotrans_fleet.semantic_traffic_client import SemanticGeometry, SemanticTrafficClient
+
+    raw = {"cellSizeMeters": 0.1, "horizonMeters": 4, "sampleStepMeters": 0.025, "reserveRadiusMeters": 0.4,
+           "footprintRadiusMeters": 0.25, "laneHalfWidthMeters": 0.14, "footprintHalfLengthMeters": 0.16,
+           "footprintHalfWidthMeters": 0.13, "footprintCenterOffsetMeters": 0.05}
+    geom = SemanticGeometry.from_payload(raw)
+    assert geom is not None and geom.footprint_center_offset == 0.05
+    centred = SemanticGeometry.from_payload({**raw, "footprintCenterOffsetMeters": 0.0})
+    client = SemanticTrafficClient(robot_code="R", topic_prefix="p", fingerprint="f", publish_json=lambda *_: None,
+                                   set_authority_ok=lambda _ok: None)
+    ahead = client._body_resources((0.0, 0.0, 0.0), geom)
+    plain = client._body_resources((0.0, 0.0, 0.0), centred)
+    # Nose 0.05 m further ahead, tail 0.05 m less far behind.
+    assert max(int(c.split(":")[1]) for c in ahead if c.startswith("cell:")) >= max(int(c.split(":")[1]) for c in plain if c.startswith("cell:"))
+    assert min(int(c.split(":")[1]) for c in ahead if c.startswith("cell:")) >= min(int(c.split(":")[1]) for c in plain if c.startswith("cell:"))
+    assert ahead != plain
