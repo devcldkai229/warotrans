@@ -132,6 +132,15 @@ class StraightLineNav:
             tx, ty = self.route[0][0], self.route[0][1]
         leg = math.hypot(tx - self._robot.x, ty - self._robot.y)
         if remaining < 0.02 and self.detour is None:
+            # Like Nav2's goal checker: it turns to the goal's yaw before it succeeds (gate permitting). Parked at the
+            # heading it arrived with, a robot facing west at EP-PARKING-B had its nose in ZONE-EAST-S (sim only).
+            goal_yaw = getattr(goal, "yaw", None)
+            if goal_yaw is not None and math.isfinite(goal_yaw) and abs(math.remainder(goal_yaw - self._robot.yaw, math.tau)) > 0.05:
+                if not gate_open:
+                    return
+                step = math.remainder(goal_yaw - self._robot.yaw, math.tau)
+                self._robot.yaw += max(-1.0 * dt, min(1.0 * dt, step))
+                return
             self.route = []
             self._finish(STATUS_SUCCEEDED)
             return
