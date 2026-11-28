@@ -50,9 +50,47 @@ def _outbound(w: World, src: list[str], tag: str, used: set, qi: bool = False) -
     return create_tr(w, "OUTBOUND_RETRIEVAL", moves, f"lab V027 {tag}", qi)[1]
 
 
+def _assigned(w: World, jobs: list[str]) -> list[str]:
+    from real_two_robot_run import robot_code
+    out = []
+    for j in jobs:
+        v = w.api.call("GET", f"/api/workflow-execution/jobs/{j}")
+        out.append(f"{v['jobNo']}={v['status']}/{robot_code(w, v.get('assignedRobotId')) or '-'}")
+    return out
+
+
+def _queue_staggered(w: World, name: str, make_jobs) -> dict:
+    """Lab 2026-11-26: robots side by side in the parking column block each other's first turn (Host rotation disc).
+    RBT-002 is held (STOP: not dispatchable) while the trips are queued, so the first trip goes to RBT-001; once
+    RBT-001 has driven 0.6 m away, RBT-002 is released and takes the next trip. Assignments are printed and checked."""
+    import math
+    import time
+    from real_two_robot_run import run_jobs
+    r2 = w.robots["RBT-002"]
+    w.api.call("POST", f"/api/fleet/robots/{r2}/commands/stop", {"reason": "lab: staggered start, RBT-001 leaves first"})
+    time.sleep(2)
+    jobs = make_jobs()
+    for j in jobs:
+        w.api.call("POST", f"/api/workflow-execution/jobs/{j}/enqueue", {}, ok=(200, 201, 202, 204, 409))
+    time.sleep(4)
+    print(f"  queued, RBT-002 held: {_assigned(w, jobs)}", flush=True)
+    x0, y0 = w.robot("RBT-001")["poseX"], w.robot("RBT-001")["poseY"]
+    t0 = time.time()
+    while time.time() - t0 < 150:
+        r = w.robot("RBT-001")
+        if math.hypot(r["poseX"] - x0, r["poseY"] - y0) >= 0.6:
+            break
+        time.sleep(1.5)
+    w.api.call("POST", f"/api/fleet/robots/{r2}/commands/resume", {}, ok=(200, 202, 409))
+    print(f"  RBT-001 moved after {time.time() - t0:.0f}s: RBT-002 released", flush=True)
+    time.sleep(6)
+    print(f"  assignments now: {_assigned(w, jobs)}", flush=True)
+    return run_jobs(w, name, jobs, timeout_s=2400)
+
+
 def H1(w):
     """1 INBOUND request, 6 boxes, 2 per shelf, through QUALITY-INSPECTION: two trips of 3, both robots."""
-    return _home_after(w, "H1", _queue_all(w, "H1", _inbound(w, ["A-1", "A-1", "A-2", "A-2", "B-1", "B-1"], "H1", qi=True)))
+    return _home_after(w, "H1", _queue_staggered(w, "H1", lambda: _inbound(w, ["A-1", "A-1", "A-2", "A-2", "B-1", "B-1"], "H1", qi=True)))
 
 
 def H2(w):
