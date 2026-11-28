@@ -1281,6 +1281,9 @@ class RobotGatewayNode(Node):
             if connected and client.state_report_due():
                 self._publish_authority_state()
             active = self._commands.move.active_command_id
+            step_back = getattr(self, "_step_back", None)
+            if step_back is not None and step_back.active is not None:
+                active = step_back.active  # STEP_BACK runs under its own command and grant
             if client.command_id is not None and active != client.command_id:
                 client.on_command_finished(client.command_id)
             pose = self._traffic_pose()

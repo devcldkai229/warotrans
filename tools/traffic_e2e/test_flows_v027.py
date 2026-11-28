@@ -69,6 +69,27 @@ base.ARTIFACTS = ARTIFACTS
 base.WAIT_POINT_CODES = set()
 RUN = base.RUN
 
+# WARO_E2E_MODEL=Zones: the RealRobot profile of 2026-11-28 (zones by body rectangle, just in time, corridors in one
+# piece, per-robot bodies: R1 = RBT-001, R2 = RBT-002, STEP_BACK in the deadlock breaker).
+ZONES_ENV: dict[str, str] = {}
+if os.environ.get("WARO_E2E_MODEL", "").lower() == "zones":
+    ZONES_ENV = {
+        "Traffic__SemanticResourceModel": "Zones",
+        "Traffic__SemanticZoneLookahead": "4",
+        "Traffic__SemanticZoneRequestMeters": "0.6",
+        "Traffic__Footprint__PaddingMeters": "0.0",
+        "Traffic__Footprint__LengthMeters": "0.32",
+        "Traffic__Footprint__WidthMeters": "0.27",
+        "Traffic__SemanticLaneHalfWidthMeters": "0.14",
+        "Traffic__WaitBodyGapMeters": "0.10",
+        f"Traffic__RobotFootprints__E2E-{RUN}-R1__LengthMeters": "0.32",
+        f"Traffic__RobotFootprints__E2E-{RUN}-R1__WidthMeters": "0.26",
+        f"Traffic__RobotFootprints__E2E-{RUN}-R1__CenterOffsetMeters": "0.05",
+        f"Traffic__RobotFootprints__E2E-{RUN}-R2__LengthMeters": "0.27",
+        f"Traffic__RobotFootprints__E2E-{RUN}-R2__WidthMeters": "0.24",
+        f"Traffic__RobotFootprints__E2E-{RUN}-R2__CenterOffsetMeters": "0.0",
+    }
+
 _staff_handovers = base.Watch.staff
 
 
@@ -147,6 +168,7 @@ def host():
         "FleetIdle__GoalCorridors": "EP-INBOUND=1.00,2.05,2.45,2.90;EP-OUTBOUND=3.70,1.82,4.50,2.90;"
                                     "EP-QUALITY-INSPECTION=3.75,0.72,4.50,1.76",
         "JobPlanning__MaxContainersPerJob": "3",  # as in the lab: M1 = two Jobs of three boxes
+        **ZONES_ENV,
     })
     h.start()
     yield h

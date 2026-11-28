@@ -225,6 +225,24 @@ class SimRobot:
         hold_log = logging.getLogger(f"sim.{code}.hold")
         self.stack.router.register(StopCommandHandler(self.motion_hold, self.stack.move.halt, self._on_motion_hold_changed, hold_log))
         self.stack.router.register(ResumeCommandHandler(self.motion_hold, self._on_motion_hold_changed, hold_log))
+        # STEP_BACK as the gateway registers it; the guarded BackUp is a straight reverse in _tick while the gate is open.
+        from warotrans_fleet.control_command_handlers import StepBackCommandHandler
+
+        self._reverse_left = 0.0
+        self._reverse_done = threading.Event()
+        self.step_backs: list[float] = []
+        self.step_back = StepBackCommandHandler(
+            held=lambda: self.motion_hold.held,
+            busy=lambda: self.stack.move.active_command_id is not None,
+            pose=lambda: (self.x, self.y, self.yaw) if self.localized else None,
+            propose=lambda poses, cid: self.client.on_plan(poses, goal=poses[-1], command_id=cid),
+            grant_ready=lambda cid: self.client.grant is not None and self.client.grant.command_id == cid
+            and self.client.is_grant_valid(),
+            backup=self._sim_backup,
+            finish=lambda cid: self.client.on_command_finished(cid),
+            log=hold_log,
+        )
+        self.stack.router.register(self.step_back)
         self._threads: list[threading.Thread] = []
 
     # ------------------------------------------------------------------ lifecycle
@@ -339,6 +357,8 @@ class SimRobot:
             if connected and self.client.state_report_due():
                 self.publish_authority_state()
             active = self.stack.move.active_command_id
+            if self.step_back.active is not None:
+                active = self.step_back.active  # STEP_BACK runs under its own command and grant
             if self.client.command_id is not None and active != self.client.command_id:
                 self.client.on_command_finished(self.client.command_id)
             if active is not None and self.nav.path and time.monotonic() - self._last_replan >= 1.0:
@@ -353,11 +373,37 @@ class SimRobot:
             self.gate_log.append((time.monotonic(), ok, self.client.last_block_reason))
             gate_open = self._gate.decide(time.monotonic()).forward and not self.motion_hold.held
             self._tick_ok = ok
-            self.nav.step(0.05, gate_open, self.speed)
+            if self._reverse_left > 0.0:
+                if gate_open:
+                    d = min(self._reverse_left, 0.08 * 0.05)
+                    self.x -= d * math.cos(self.yaw)
+                    self.y -= d * math.sin(self.yaw)
+                    self._reverse_left -= d
+                    self.steps.append(Step(time.monotonic(), self.x, self.y, self._tick_ok))
+                    if self._reverse_left <= 1e-6:
+                        self._reverse_left = 0.0
+                        self._reverse_done.set()
+            else:
+                self.nav.step(0.05, gate_open, self.speed)
             if self.client.grant is not None and self.localized:
                 cleared = self.client.resources_cleared_at(self.x, self.y)
                 if cleared:
                     self.client.publish_cleared_resources(cleared, x=self.x, y=self.y, yaw=self.yaw, localization_ok=True)
+
+    def _sim_backup(self, distance: float, speed: float) -> Optional[str]:
+        """Guarded BackUp stand-in: the gateway's traffic check, then a straight reverse (gate-checked in _tick)."""
+        reason = self.client.recovery_block_reason((self.x, self.y, self.yaw), "backup", min(distance, 0.12))
+        if reason is not None:
+            return reason
+        self._reverse_done.clear()
+        with self._lock:
+            self._reverse_left = distance
+        if not self._reverse_done.wait(distance / 0.08 + 6.0):
+            with self._lock:
+                self._reverse_left = 0.0
+            return "BACKUP_TIMEOUT"
+        self.step_backs.append(distance)
+        return None
 
     def move_by(self, dx: float, dy: float) -> None:
         self.x += dx
