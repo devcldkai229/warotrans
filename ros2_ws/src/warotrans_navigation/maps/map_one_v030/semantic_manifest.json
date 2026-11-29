@@ -1,0 +1,38 @@
+{
+  "mapCode": "MAP-ONE-V030",
+  "mapVersionId": "893cd25c-387a-411f-8c96-729ca83837f3",
+  "frameId": "map",
+  "resolution": 0.05,
+  "origin": [
+    0.990905,
+    -1.506084,
+    0.0
+  ],
+  "occupancySha256": "8a82b331a98a9120b5123c54ed0bf98200013d3e9b5f9e1f6f446a118e28a905",
+  "imageWidth": 73,
+  "imageHeight": 89,
+  "contentHash": "6cf0f9e383bbf3eae10fbd1281e945c8ab9dfc36f253bf2760028321f8d9fec6",
+  "footprintMeters": {
+    "length": 0.32,
+    "width": 0.26,
+    "padding": 0.02
+  },
+  "navRuntime": "nav2_semantic",
+  "target": "real_robot",
+  "sourceSnapshot": "snap_v030",
+  "exportedAt": "2026-11-29T06:13:24.769369+00:00",
+  "semanticMapFingerprint": "a1b4710f82a1b7ddf32c9c09fe01de33c339d694ae05cbda94738094e0bcf6fc",
+  "plannerId": "warotrans_lane_planner::LaneAwareNavfn",
+  "stage": 2,
+  "policies": {
+    "keepout": "keepout.yaml",
+    "keepout_planning": "keepout_planning.yaml",
+    "keepout_zones": "keepout.json",
+    "speed": "speed.yaml",
+    "lanes": "lanes.json",
+    "no_stop": "no_stop.json",
+    "single_occupancy": "single_occupancy.json",
+    "traffic_zones": "traffic_zones.json"
+  },
+  "note": "Stage-2 fingerprint includes lanes/zones/endpoints/yaw; SINGLE_OCCUPANCY not enforced"
+}

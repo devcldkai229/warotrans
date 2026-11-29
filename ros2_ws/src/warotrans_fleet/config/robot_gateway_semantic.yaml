@@ -66,6 +66,7 @@ robot_gateway:
     # 1.2-9.3 cm. 0.08 m -> 2 of 3 legs re-drove the docking and one ended worse (12.9 cm): AMCL is good to ~5-10 cm,
     # so a tighter limit only adds shuffling. Set the Endpoints' positionTolerance to 0.10 as well (was 0.12).
     arrival_refine_xy_m: 0.10      # the NAVIGATE's positionTolerance (Endpoint) wins when it is sent
+    ignore_goal_yaw: true          # 2026-11-29: endpoints have no heading; position only, docking off
     arrival_refine_yaw_rad: 0.0873 # 5 deg, operator 2026-11-15 (1 deg earlier that day; 0.15 before)
     docking_align_yaw_rad: 0.0873  # align step skipped when already within 5 deg
     docking_approach_lateral_m: 0.05  # half the 0.10 m endpoint tolerance

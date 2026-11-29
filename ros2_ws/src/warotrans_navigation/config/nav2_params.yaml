@@ -75,7 +75,9 @@ controller_server:
       # "hang"). With deadband compensation the robot moves 0.10 m in ~1-3 s, so 20 s is ample.
       # 0.10 → 0.05: a docking run in can be 0.05–0.15 m long in total.
       required_movement_radius: 0.05
-      movement_time_allowance: 20.0
+      # 2026-11-26: 20 -> 10 s. A robot stuck behind another one now gives up sooner, and the gateway re-sends the
+      # goal (a new plan) instead of standing still for the whole window.
+      movement_time_allowance: 10.0
 
     general_goal_checker:
       stateful: true
@@ -94,7 +96,8 @@ controller_server:
       # 2026-10-16: RViz (WSL) gửi goal luôn có yaw = 0 (17/17 goal đo được) → robot quay tại chỗ
       # tới heading giả, open-loop vọt lố + đảo chiều liên tục. π = bỏ qua heading khi đến đích.
       # Đặt lại 0.25 khi cần heading thật (docking) và nguồn goal gửi yaw đúng.
-      yaw_goal_tolerance: 0.0873    # radians (5°); was 0.15 (2026-11-13), 0.08, 0.13, earlier 3.14
+      # 2026-11-29 (operator): endpoints have no heading; arriving at the position is enough (was 0.0873 = 5 deg).
+      yaw_goal_tolerance: 6.28
 
     # Docking straight moves (warotrans_fleet/docking_navigator.py): position only. A straight run in a bay cannot
     # correct the heading; the gateway's final align step (NavigateToPose, general checker) does that.
@@ -119,13 +122,16 @@ controller_server:
       # 2026-11-13 operator: cruise 0.10 -> 0.40 m/s (at 0.10 the wheels slipped and the pose drifted from the UI).
       # The SPEED zone mask caps it at 0.20 m/s there; approach scaling slows it before the goal.
       # 2026-11-15 operator: default cruise 0.35 m/s, SPEED zones 0.25 m/s.
-      desired_linear_vel: 0.35
+      desired_linear_vel: 0.28      # 2026-11-29 (operator): RBT-001 a little slower (was 0.35)
       # Lookahead ~1 chassis length. With inflation now keeping the path centred in the aisle
       # (no corner hugging), 0.30 tracks 90° turns without oscillating.
       # 2026-11-11: 0.30/0.20 → 0.22/0.15. A carrot 0.30 m ahead starts the turn early and the body cuts the corner
       # toward the opposite lane (lane centres are 0.66 m apart on MAP-ONE).
       lookahead_dist: 0.22
-      min_lookahead_dist: 0.15
+      # 2026-11-26: 0.15 -> 0.20. With 0.15 m and a 29 deg heading error RPP asked for a 0.16 m radius, under half the
+      # wheel separation (0.198 m): the inner wheels stopped, the skid-steer pivoted on one side, slipped and AMCL lost
+      # the robot. 0.20 m with the 17 deg rotate threshold below keeps every arc above ~0.34 m.
+      min_lookahead_dist: 0.20
       max_lookahead_dist: 0.45
       lookahead_time: 0.8
       # In-place turn rate. 0.35 rad/s (≈25 % PWM, open loop) stalled the skid-steer wheels at
@@ -144,7 +150,7 @@ controller_server:
       use_cost_regulated_linear_velocity_scaling: true
       cost_scaling_dist: 0.4
       cost_scaling_gain: 1.0
-      inflation_cost_scaling_factor: 4.0   # must equal the costmaps' cost_scaling_factor
+      inflation_cost_scaling_factor: 6.0   # must equal the costmaps' cost_scaling_factor
       # Slow earlier on tight curves (warehouse 90°); still above crawl min_speed
       regulated_linear_scaling_min_radius: 0.9
       regulated_linear_scaling_min_speed: 0.05
@@ -153,7 +159,9 @@ controller_server:
       # Class A: stop-and-rotate when heading error large before translating (skid-steer 90° turns)
       use_rotate_to_heading: true
       # 0.785 → 0.5 (~29°): at a 90° corner the robot stops and pivots near the lane centre instead of arcing across.
-      rotate_to_heading_min_angle: 0.5
+      # 2026-11-26: 0.5 -> 0.3 (~17 deg): a larger heading error is turned on the spot (both sides opposite), not with
+      # an arc tighter than half the wheel separation (pivot on one side, slip).
+      rotate_to_heading_min_angle: 0.3
       max_angular_accel: 0.8       # TUNING
       # Slightly wider latch after enabling rotate-to-heading (in-place spin can leave path briefly)
       max_robot_pose_search_dist: 2.0
@@ -179,7 +187,7 @@ controller_server:
       use_cost_regulated_linear_velocity_scaling: true
       cost_scaling_dist: 0.4
       cost_scaling_gain: 1.0
-      inflation_cost_scaling_factor: 4.0
+      inflation_cost_scaling_factor: 6.0
       regulated_linear_scaling_min_radius: 0.9
       regulated_linear_scaling_min_speed: 0.05
       use_fixed_curvature_lookahead: true   # needed by interpolate_curvature_after_goal (below)
@@ -213,7 +221,7 @@ controller_server:
       max_allowed_time_to_collision_up_to_carrot: 1.0
       use_regulated_linear_velocity_scaling: false
       use_cost_regulated_linear_velocity_scaling: false
-      inflation_cost_scaling_factor: 4.0
+      inflation_cost_scaling_factor: 6.0
       regulated_linear_scaling_min_radius: 0.9
       regulated_linear_scaling_min_speed: 0.05
       use_fixed_curvature_lookahead: true
@@ -242,7 +250,7 @@ controller_server:
       max_allowed_time_to_collision_up_to_carrot: 1.0
       use_regulated_linear_velocity_scaling: false
       use_cost_regulated_linear_velocity_scaling: false
-      inflation_cost_scaling_factor: 4.0
+      inflation_cost_scaling_factor: 6.0
       regulated_linear_scaling_min_radius: 0.9
       regulated_linear_scaling_min_speed: 0.03
       use_fixed_curvature_lookahead: false
@@ -320,13 +328,18 @@ velocity_smoother:
   ros__parameters:
     use_sim_time: false
     smoothing_frequency: 20.0
-    scale_velocities: false
+    # 2026-11-26: false -> true. Each axis ramped on its own: when RPP switched from driving to rotate-to-heading the
+    # linear speed decayed over ~0.4 s while the turn already ramped up, an arc of ~0.2-0.4 m radius = about half
+    # the wheel separation: the inner wheels stood still and the skid-steer pivoted on one side (slip, AMCL jumps).
+    # Scaled, the output keeps the controller's linear/angular ratio: a pure turn starts once the robot has stopped.
+    # Manual drive (teleop, map building) does not go through the smoother and is not affected.
+    scale_velocities: true
     # Stays OPEN_LOOP on purpose: CLOSED_LOOP ramps from the *measured* velocity, so a stalled
     # wheel (measured 0) would keep the command under the motor deadband forever.
     feedback: "OPEN_LOOP"
     # In the cmd_vel pipeline since 2026-10-16: controller/behaviors -> cmd_vel_nav ->
     # velocity_smoother -> cmd_vel_smoothed -> collision_monitor -> cmd_vel -> esp32_bridge
-    max_velocity: [0.35, 0.0, 0.6]     # 2026-11-15: cruise 0.35 m/s (0.40 on 2026-11-13, 0.10 before)
+    max_velocity: [0.28, 0.0, 0.6]     # 2026-11-29: 0.28 m/s, operator asked RBT-001 a little slower (0.35 on 2026-11-15)
     min_velocity: [-0.20, 0.0, -0.6]   # reverse bay moves 0.20 m/s
     max_accel: [0.5, 0.0, 1.2]
     max_decel: [-0.5, 0.0, -1.2]
@@ -404,8 +417,8 @@ local_costmap:
         # at T-junctions (RPP "collision ahead" → FollowPath fails → recovery loop). 0.35 / 4.0
         # keeps paths in the middle of the aisle; aisles of 0.55–0.9 m stay passable
         # (centre-line cost ≈ 130 < inscribed 253). Must match RPP inflation_cost_scaling_factor.
-        cost_scaling_factor: 4.0
-        inflation_radius: 0.35
+        cost_scaling_factor: 6.0
+        inflation_radius: 0.25  # 2026-11-28: was 0.35 (lane 0.6 m, robot ~0.26 m wide)
       keepout_filter:
         plugin: "nav2_costmap_2d::KeepoutFilter"
         enabled: false
@@ -454,8 +467,8 @@ global_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         # Same as local (see the local costmap note): path centred in the aisle.
-        cost_scaling_factor: 4.0
-        inflation_radius: 0.35
+        cost_scaling_factor: 6.0
+        inflation_radius: 0.25  # 2026-11-28: was 0.35 (lane 0.6 m, robot ~0.26 m wide)
       keepout_filter:
         plugin: "nav2_costmap_2d::KeepoutFilter"
         enabled: false

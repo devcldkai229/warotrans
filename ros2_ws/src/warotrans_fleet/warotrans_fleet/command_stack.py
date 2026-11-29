@@ -50,7 +50,8 @@ def build_command_stack(
     expected_graph_hash: Optional[str] = None,
     traffic_hold_active: Callable[[], bool] = lambda: False,
     traffic_wait_active: Callable[[], bool] = lambda: False,
-    obstacle_wait_sec: float = 60.0,
+    obstacle_wait_sec: float = 8.0,  # lab 2026-11-29: report a blocked way sooner (was 15)
+    hold_replan_sec: float = 6.0,
     arrival_settle_sec: float = 0.0,
     arrival_pose: Callable[[], Optional[tuple[float, float, float]]] = lambda: None,
     motion_hold_active: Callable[[], bool] = lambda: False,
@@ -59,6 +60,7 @@ def build_command_stack(
     arrival_refine_yaw_rad: float = 0.087,
     arrival_max_refines: int = 0,
     goal_base_offset: Callable[[], float] = lambda: 0.0,
+    ignore_goal_yaw: bool = False,
 ) -> CommandStack:
     lock = threading.RLock()
     router = CommandRouter(
@@ -89,6 +91,7 @@ def build_command_stack(
         traffic_hold_active=traffic_hold_active,
         traffic_wait_active=traffic_wait_active,
         obstacle_wait_sec=obstacle_wait_sec,
+        hold_replan_sec=hold_replan_sec,
         arrival_settle_sec=arrival_settle_sec,
         arrival_pose=arrival_pose,
         motion_hold_active=motion_hold_active,
@@ -97,6 +100,7 @@ def build_command_stack(
         arrival_refine_yaw_rad=arrival_refine_yaw_rad,
         arrival_max_refines=arrival_max_refines,
         goal_base_offset=goal_base_offset,
+        ignore_goal_yaw=ignore_goal_yaw,
     )
     router.register(move)
     router.register(CancelCommandHandler(move))

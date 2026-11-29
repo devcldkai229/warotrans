@@ -132,6 +132,15 @@ class StraightLineNav:
             tx, ty = self.route[0][0], self.route[0][1]
         leg = math.hypot(tx - self._robot.x, ty - self._robot.y)
         if remaining < 0.02 and self.detour is None:
+            # Like Nav2's goal checker: it turns to the goal's yaw before it succeeds (gate permitting). Parked at the
+            # heading it arrived with, a robot facing west at EP-PARKING-B had its nose in ZONE-EAST-S (sim only).
+            goal_yaw = getattr(goal, "yaw", None)
+            if goal_yaw is not None and math.isfinite(goal_yaw) and abs(math.remainder(goal_yaw - self._robot.yaw, math.tau)) > 0.05:
+                if not gate_open:
+                    return
+                step = math.remainder(goal_yaw - self._robot.yaw, math.tau)
+                self._robot.yaw += max(-1.0 * dt, min(1.0 * dt, step))
+                return
             self.route = []
             self._finish(STATUS_SUCCEEDED)
             return
@@ -221,10 +230,32 @@ class SimRobot:
             # detour away from the goal is not a blocked robot).
             arrival_pose=lambda: (self.x, self.y, self.yaw) if self.localized else None,
             motion_hold_active=lambda: self.motion_hold.held,
+            # Like the gateway (2026-11-29): the backend says per goal whether the heading counts (headingRequired).
+            ignore_goal_yaw=True,
         )
         hold_log = logging.getLogger(f"sim.{code}.hold")
         self.stack.router.register(StopCommandHandler(self.motion_hold, self.stack.move.halt, self._on_motion_hold_changed, hold_log))
         self.stack.router.register(ResumeCommandHandler(self.motion_hold, self._on_motion_hold_changed, hold_log))
+        # STEP_BACK as the gateway registers it; the guarded BackUp is a straight reverse in _tick while the gate is open.
+        from warotrans_fleet.control_command_handlers import StepBackCommandHandler
+
+        self._reverse_left = 0.0
+        self._reverse_done = threading.Event()
+        self.step_backs: list[float] = []
+        self.step_back_turns: list[float] = []
+        self.step_back = StepBackCommandHandler(
+            held=lambda: self.motion_hold.held,
+            busy=lambda: self.stack.move.active_command_id is not None,
+            pose=lambda: (self.x, self.y, self.yaw) if self.localized else None,
+            propose=lambda poses, cid: self.client.on_plan(poses, goal=poses[-1], command_id=cid),
+            grant_ready=lambda cid: self.client.grant is not None and self.client.grant.command_id == cid
+            and self.client.is_grant_valid(),
+            backup=self._sim_backup,
+            finish=lambda cid: self.client.on_command_finished(cid),
+            log=hold_log,
+            spin=self._sim_spin,
+        )
+        self.stack.router.register(self.step_back)
         self._threads: list[threading.Thread] = []
 
     # ------------------------------------------------------------------ lifecycle
@@ -339,6 +370,8 @@ class SimRobot:
             if connected and self.client.state_report_due():
                 self.publish_authority_state()
             active = self.stack.move.active_command_id
+            if self.step_back.active is not None:
+                active = self.step_back.active  # STEP_BACK runs under its own command and grant
             if self.client.command_id is not None and active != self.client.command_id:
                 self.client.on_command_finished(self.client.command_id)
             if active is not None and self.nav.path and time.monotonic() - self._last_replan >= 1.0:
@@ -353,11 +386,47 @@ class SimRobot:
             self.gate_log.append((time.monotonic(), ok, self.client.last_block_reason))
             gate_open = self._gate.decide(time.monotonic()).forward and not self.motion_hold.held
             self._tick_ok = ok
-            self.nav.step(0.05, gate_open, self.speed)
+            if self._reverse_left > 0.0:
+                if gate_open:
+                    d = min(self._reverse_left, 0.08 * 0.05)
+                    self.x -= d * math.cos(self.yaw)
+                    self.y -= d * math.sin(self.yaw)
+                    self._reverse_left -= d
+                    self.steps.append(Step(time.monotonic(), self.x, self.y, self._tick_ok))
+                    if self._reverse_left <= 1e-6:
+                        self._reverse_left = 0.0
+                        self._reverse_done.set()
+            else:
+                self.nav.step(0.05, gate_open, self.speed)
             if self.client.grant is not None and self.localized:
                 cleared = self.client.resources_cleared_at(self.x, self.y)
                 if cleared:
                     self.client.publish_cleared_resources(cleared, x=self.x, y=self.y, yaw=self.yaw, localization_ok=True)
+
+    def _sim_backup(self, distance: float, speed: float) -> Optional[str]:
+        """Guarded BackUp stand-in: the gateway's traffic check, then a straight reverse (gate-checked in _tick)."""
+        reason = self.client.recovery_block_reason((self.x, self.y, self.yaw), "backup", min(distance, 0.12))
+        if reason is not None:
+            return reason
+        self._reverse_done.clear()
+        with self._lock:
+            self._reverse_left = distance
+        if not self._reverse_done.wait(distance / 0.08 + 6.0):
+            with self._lock:
+                self._reverse_left = 0.0
+            return "BACKUP_TIMEOUT"
+        self.step_backs.append(distance)
+        return None
+
+    def _sim_spin(self, angle: float) -> Optional[str]:
+        """Guarded Spin stand-in: the gateway's traffic check, then the turn in place at once."""
+        reason = self.client.recovery_block_reason((self.x, self.y, self.yaw), "spin", 0.0)
+        if reason is not None:
+            return reason
+        with self._lock:
+            self.yaw = math.atan2(math.sin(self.yaw + angle), math.cos(self.yaw + angle))
+        self.step_back_turns.append(angle)
+        return None
 
     def move_by(self, dx: float, dy: float) -> None:
         self.x += dx

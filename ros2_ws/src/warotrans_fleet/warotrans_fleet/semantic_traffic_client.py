@@ -42,6 +42,8 @@ class SemanticGeometry:
     lane_half_width: float = 0.0
     footprint_half_length: float = 0.0
     footprint_half_width: float = 0.0
+    # Body centre ahead of the pose (turning centre): RBT-001 0.05 m. The body rectangle is checked there.
+    footprint_center_offset: float = 0.0
 
     @staticmethod
     def from_payload(raw: Any) -> Optional["SemanticGeometry"]:
@@ -57,6 +59,7 @@ class SemanticGeometry:
                 lane_half_width=float(raw.get("laneHalfWidthMeters") or 0.0),
                 footprint_half_length=float(raw.get("footprintHalfLengthMeters") or 0.0),
                 footprint_half_width=float(raw.get("footprintHalfWidthMeters") or 0.0),
+                footprint_center_offset=float(raw.get("footprintCenterOffsetMeters") or 0.0),
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -457,8 +460,9 @@ class SemanticTrafficClient:
         if geometry.lane_half_width <= 0:
             return footprint_resources(pose[0], pose[1], radius, self.zones, geometry.cell_size, geometry)
         out: set[str] = set()
+        off = geometry.footprint_center_offset
         rect_cells(
-            pose[0], pose[1], pose[2],
+            pose[0] + off * math.cos(pose[2]), pose[1] + off * math.sin(pose[2]), pose[2],
             geometry.footprint_half_length + max(0.0, self.stop_margin_m),
             geometry.footprint_half_width + max(0.0, self.side_margin_m),
             geometry.cell_size, out,

@@ -8,13 +8,18 @@ because moving the robot's belief under a running goal sends it somewhere else.
 
 from __future__ import annotations
 
+import math
 import threading
+import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
 from warotrans_fleet.command_contract import (
+    OUTCOME_FAILED,
     OUTCOME_SUCCEEDED,
     REASON_BUSY,
+    REASON_INVALID_PAYLOAD,
+    REASON_NOT_LOCALIZED,
     CommandEnvelope,
     CommandRejected,
     parse_navigate_target,
@@ -145,3 +150,141 @@ class LocalizeCommandHandler:
             session.complete(OUTCOME_SUCCEEDED, result={"x": target.x, "y": target.y, "yaw": target.yaw})
 
         return AckDecision.accept(after_ack=_after_ack)
+
+
+STEP_BACK = "STEP_BACK"
+STEP_BACK_MIN_M = 0.05
+STEP_BACK_MAX_M = 0.50
+# One guarded BackUp at a time: recovery_guard (max_backup_m 0.12) and the gateway's traffic check
+# (recovery_backup_check_m 0.12) each authorize this much; a longer step back is several of them in a row.
+STEP_BACK_PIECE_M = 0.10
+# The turn in place after backing off (turnRad, + = left), away from the other robot (lab 2026-11-29).
+STEP_BACK_MAX_TURN_RAD = 1.2
+
+
+def step_back_poses(
+    pose: tuple[float, float, float], distance: float, spacing: float = 0.05, turn: float = 0.0
+) -> list[tuple[float, float, float]]:
+    """The straight reverse line from ``pose`` (the robot keeps its heading), as plan poses for the traffic proposal; with
+    a ``turn`` the last pose is repeated with the heading it turns to (a turn in place covers the same cells)."""
+    x, y, yaw = pose
+    n = max(1, math.ceil(distance / spacing))
+    poses = [(x - distance * k / n * math.cos(yaw), y - distance * k / n * math.sin(yaw), yaw) for k in range(n + 1)]
+    if abs(turn) > 1e-3:
+        ex, ey, _ = poses[-1]
+        poses.append((ex, ey, math.atan2(math.sin(yaw + turn), math.cos(yaw + turn))))
+    return poses
+
+
+class StepBackCommandHandler:
+    """STEP_BACK (lab 2026-11-28): back straight off ``distanceM`` along the heading, to part two robots stopped too close.
+
+    The robot proposes the reverse line to traffic under this command, waits for the grant, then backs off in pieces of
+    ``STEP_BACK_PIECE_M`` through the guarded BackUp: each piece is checked against the floor behind (LiDAR) and the
+    grant, and the gate keeps checking while it moves. It stops at the first refusal and reports how far it got.
+    Refused while the robot holds motion (STOP), runs a MOVE, or has no localized pose.
+    """
+
+    command_type = STEP_BACK
+
+    def __init__(
+        self,
+        *,
+        held: Callable[[], bool],
+        busy: Callable[[], bool],
+        pose: Callable[[], Optional[tuple[float, float, float]]],
+        propose: Callable[[list, str], None],
+        grant_ready: Callable[[str], bool],
+        backup: Callable[[float, float], Optional[str]],
+        finish: Callable[[str], None],
+        log: LogSink,
+        spin: Optional[Callable[[float], Optional[str]]] = None,
+        grant_timeout_sec: float = 15.0,
+        sleep: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
+        run_async: Optional[Callable[[Callable[[], None]], None]] = None,
+    ) -> None:
+        self._held = held
+        self._busy = busy
+        self._pose = pose
+        self._propose = propose
+        self._grant_ready = grant_ready
+        self._backup = backup
+        self._spin = spin
+        self._finish = finish
+        self._log = log
+        self._grant_timeout = grant_timeout_sec
+        self._sleep = sleep
+        self._monotonic = monotonic
+        self._run_async = run_async or (lambda fn: threading.Thread(target=fn, name="step-back", daemon=True).start())
+        self.active: Optional[str] = None
+
+    def handle(self, command: CommandEnvelope, session: CommandSession) -> AckDecision:
+        if self._held():
+            raise CommandRejected(REASON_BUSY, "motion is held (STOP); resume first")
+        if self._busy() or self.active is not None:
+            raise CommandRejected(REASON_BUSY, "a MOVE or a step back is running")
+        try:
+            distance = float(command.payload.get("distanceM"))
+            speed = float(command.payload.get("speedMps") or 0.08)
+            turn = float(command.payload.get("turnRad") or 0.0)
+        except (TypeError, ValueError):
+            raise CommandRejected(REASON_INVALID_PAYLOAD, "distanceM required") from None
+        if not (abs(turn) <= STEP_BACK_MAX_TURN_RAD):
+            raise CommandRejected(REASON_INVALID_PAYLOAD, f"turnRad <= {STEP_BACK_MAX_TURN_RAD}")
+        if self._spin is None:
+            turn = 0.0  # no guarded spin on this robot: back straight only
+        if not (STEP_BACK_MIN_M <= distance <= STEP_BACK_MAX_M) or not (0.0 < speed <= 0.15):
+            raise CommandRejected(REASON_INVALID_PAYLOAD, f"distanceM {STEP_BACK_MIN_M}-{STEP_BACK_MAX_M}, speedMps <= 0.15")
+        pose = self._pose()
+        if pose is None:
+            raise CommandRejected(REASON_NOT_LOCALIZED, "no localized pose")
+        command_id = command.command_id
+        self.active = command_id
+
+        def _run() -> None:
+            done, stopped_by, turned, turn_stopped_by = 0.0, None, 0.0, None
+            try:
+                self._propose(step_back_poses(pose, distance, turn=turn), command_id)
+                deadline = self._monotonic() + self._grant_timeout
+                while not self._grant_ready(command_id):
+                    if self._held():
+                        stopped_by = "MOTION_HELD"
+                        break
+                    if self._monotonic() > deadline:
+                        stopped_by = "TRAFFIC_NOT_GRANTED"
+                        break
+                    self._sleep(0.1)
+                while stopped_by is None and done < distance - 1e-3:
+                    if self._held():
+                        stopped_by = "MOTION_HELD"
+                        break
+                    piece = min(STEP_BACK_PIECE_M, distance - done)
+                    stopped_by = self._backup(piece, speed)
+                    if stopped_by is None:
+                        done += piece
+                # Then turn away from the other robot (guarded spin: floor around it, traffic grant), so the next plan
+                # leaves the line the two met on. A refused turn still counts as a step back.
+                if stopped_by is None and done > 0.0 and abs(turn) > 1e-3 and self._spin is not None and not self._held():
+                    turn_stopped_by = self._spin(turn)
+                    if turn_stopped_by is None:
+                        turned = turn
+            except Exception as exc:  # noqa: BLE001 - reported, never left running
+                stopped_by = f"INTERNAL_ERROR:{exc!r}"[:120]
+            finally:
+                self._finish(command_id)
+                self.active = None
+            result = {"distanceM": round(done, 3), "requestedM": distance, "stoppedBy": stopped_by}
+            if abs(turn) > 1e-3:
+                result.update({"turnedRad": round(turned, 3), "requestedTurnRad": turn, "turnStoppedBy": turn_stopped_by})
+            if done > 0.0:
+                self._log.info(
+                    f"[StepBack] {command_id} backed {done:.2f}/{distance:.2f} m stoppedBy={stopped_by}"
+                    f" turned {turned:+.2f}/{turn:+.2f} rad turnStoppedBy={turn_stopped_by}"
+                )
+                session.complete(OUTCOME_SUCCEEDED, result=result)
+            else:
+                self._log.warning(f"[StepBack] {command_id} did not move: {stopped_by}")
+                session.complete(OUTCOME_FAILED, error_code=stopped_by or "NOT_MOVED", result=result)
+
+        return AckDecision.accept(after_ack=lambda: self._run_async(_run))

@@ -75,7 +75,9 @@ CRUISE_SPEED_MPS = 0.35
 # zone (SemanticReservation.PlanHitsKeepout), so the planner must keep its distance itself. Nav2 applies costmap filters
 # AFTER the layers, so this mask is not inflated again by the InflationLayer. (2026-11-24: setting it to 0 made the
 # planner hug the MAP-ONE-V019 ZONE-KEEP-OUT-BOUND divider; every plan was refused, KEEPOUT_VIOLATION, robots stuck.)
-KEEPOUT_PLANNING_INFLATE_M = 0.25
+# 2026-11-28: 0.25 -> 0.20 (lab V029: the 0.25 m band took 0.59 m of the 1.67 m SOUTH corridor). Not below ~0.20: the
+# Host backstop refuses a plan whose centre comes within the robot's half width (0.13 m) and AMCL drifts a few cm.
+KEEPOUT_PLANNING_INFLATE_M = 0.20
 
 
 def rasterize_keepout(
