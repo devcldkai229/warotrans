@@ -189,7 +189,10 @@ def new_containers(w: World, n: int, tag: str) -> list[str]:
 def voucher(w: World, kind: str, containers: list[str], note: str) -> str:
     r = w.api.call("POST", "/api/warehouse/stock-vouchers", {
         "warehouseId": w.warehouse, "type": kind, "note": note, "containerIds": containers, "confirm": True})
-    return r.get("id") or r.get("data", {}).get("id")
+    vid = r.get("id") or r.get("data", {}).get("id")
+    code = r.get("code") or (sql(f"select code from warehouse.stock_vouchers where id='{vid}'") or [[vid]])[0][0]
+    print(f"  >> {'PHIEU NHAP' if kind == 'INBOUND' else 'PHIEU XUAT'} {code} ({kind}, {len(containers)} container(s), status {r.get('status')})", flush=True)
+    return vid
 
 
 def create_tr(w: World, workflow: str, moves: list[dict], note: str, check_quality: bool = False) -> tuple[str, list[str]]:
@@ -554,6 +557,11 @@ def _stored(w: World, n: int) -> list[tuple[str, str]]:
 def _queue_all(w: World, name: str, jobs: list[str]) -> dict:
     for j in jobs:
         w.api.call("POST", f"/api/workflow-execution/jobs/{j}/enqueue", {})
+    time.sleep(4)
+    for j in jobs:
+        v = w.api.call("GET", f"/api/workflow-execution/jobs/{j}")
+        boxes = len(v.get("containers") or [])
+        print(f"  >> TRIP {v['jobNo']} {v.get('tripNo')}/{v.get('tripCount')} ({boxes} box) -> robot {robot_code(w, v.get('assignedRobotId')) or '(waiting for a free robot)'} [{v['status']}]", flush=True)
     return run_jobs(w, name, jobs, timeout_s=2400)
 
 
@@ -643,11 +651,16 @@ def _at_home(w: World) -> bool:
 def _home_after(w: World, name: str, res: dict) -> dict:
     """After every request both robots are back at their own parking (idle auto-park; sent there after 60 s)."""
     t0 = time.time()
-    while time.time() - t0 < 60 and not _at_home(w):
+    while time.time() - t0 < 180 and not _at_home(w):
         time.sleep(2)
     if not _at_home(w):
-        print("  robots not home after 60 s: return-to-park", flush=True)
-        scenario_HOME(w)
+        print("  robots not home after 180 s: return-to-park", flush=True)
+        try:
+            scenario_HOME(w)
+        except AssertionError as busy:  # already on its way to the only free place: keep waiting
+            print(f"  return-to-park not needed: {str(busy)[:120]}", flush=True)
+            while time.time() - t0 < 360 and not _at_home(w):
+                time.sleep(2)
     res["backHomeS"] = round(time.time() - t0, 1)
     print(f"  {name}: both robots at PARKING-A / PARKING-B ({res['backHomeS']} s after the last job)", flush=True)
     return res

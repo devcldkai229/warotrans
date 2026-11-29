@@ -136,7 +136,8 @@ class DockingNavigator:
         return None if plan.plain else plan
 
     def send_goal(self, goal: NavGoal, ticket: GoalTicket, callbacks: GoalCallbacks) -> None:
-        if self._geometry is None:
+        if self._geometry is None or not getattr(goal, "heading_required", True):
+            # No heading to arrive on (shelf, INBOUND, OUTBOUND): a plain Nav2 goal, no run in / align.
             self._inner.send_goal(goal, ticket, callbacks)
             return
         plan = self._plan(goal)

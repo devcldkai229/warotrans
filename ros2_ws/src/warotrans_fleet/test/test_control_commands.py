@@ -148,10 +148,14 @@ def test_the_real_move_handler_refuses_while_held_and_halt_cancels_its_goal():
 from warotrans_fleet.control_command_handlers import StepBackCommandHandler, step_back_poses  # noqa: E402
 
 
-def _step_back_setup(*, granted=True, refuse_piece=None, held=False):
+def _step_back_setup(*, granted=True, refuse_piece=None, held=False, refuse_spin=False, with_spin=True):
     rec = Recorder()
     router = CommandRouter(robot_code=ROBOT, publisher=rec, log=logging.getLogger("t"))
-    calls = {"proposed": [], "pieces": [], "finished": [], "now": 0.0}
+    calls = {"proposed": [], "pieces": [], "finished": [], "now": 0.0, "spins": []}
+
+    def spin(angle):
+        calls["spins"].append(angle)
+        return "SPIN_NOT_CLEAR" if refuse_spin else None
 
     def backup(distance, speed):
         calls["pieces"].append(round(distance, 3))
@@ -173,6 +177,7 @@ def _step_back_setup(*, granted=True, refuse_piece=None, held=False):
         sleep=sleep,
         monotonic=lambda: calls["now"],
         run_async=lambda fn: fn(),
+        spin=spin if with_spin else None,
     )
     router.register(handler)
     return rec, router, calls, handler
@@ -221,3 +226,30 @@ def test_step_back_is_refused_while_motion_is_held_or_the_distance_is_out_of_ran
 def test_step_back_poses_follow_the_heading_backwards():
     poses = step_back_poses((0.0, 0.0, 1.5707963267948966), 0.2)
     assert abs(poses[-1][0]) < 1e-9 and abs(poses[-1][1] + 0.2) < 1e-9
+
+
+def test_step_back_then_turns_away_and_proposes_the_turned_heading():
+    # Lab 2026-11-29: a straight reverse put the pair back on the same line; the host now asks for a turn away.
+    rec, router, calls, _ = _step_back_setup()
+    router.handle_message(_body("sb-6", "STEP_BACK", {"distanceM": 0.20, "turnRad": 0.6}))
+    poses, _ = calls["proposed"][0]
+    assert abs(poses[-1][2] - 0.6) < 1e-9 and abs(poses[-2][0] - poses[-1][0]) < 1e-9
+    assert calls["pieces"] == [0.1, 0.1] and calls["spins"] == [0.6]
+    result = rec.results[-1]
+    assert result["outcome"] == "SUCCEEDED" and result["result"]["turnedRad"] == 0.6
+
+
+def test_a_refused_turn_still_counts_as_a_step_back_and_no_spin_means_straight_only():
+    rec, router, calls, _ = _step_back_setup(refuse_spin=True)
+    router.handle_message(_body("sb-7", "STEP_BACK", {"distanceM": 0.10, "turnRad": -0.6}))
+    result = rec.results[-1]
+    assert result["outcome"] == "SUCCEEDED"
+    assert result["result"]["turnedRad"] == 0.0 and result["result"]["turnStoppedBy"] == "SPIN_NOT_CLEAR"
+
+    rec, router, calls, _ = _step_back_setup(with_spin=False)
+    router.handle_message(_body("sb-8", "STEP_BACK", {"distanceM": 0.10, "turnRad": 0.6}))
+    assert calls["spins"] == [] and "turnedRad" not in rec.results[-1]["result"]
+
+    rec, router, calls, _ = _step_back_setup()
+    router.handle_message(_body("sb-9", "STEP_BACK", {"distanceM": 0.10, "turnRad": 2.0}))
+    assert rec.acks[-1]["accepted"] is False and rec.acks[-1]["reasonCode"] == "INVALID_PAYLOAD"

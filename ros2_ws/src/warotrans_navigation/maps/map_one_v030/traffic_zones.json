@@ -1,0 +1,513 @@
+{
+ "note": "MAP-ONE-V029 zone partition, lab 2026-11-26 (Host Traffic:SemanticResourceModel=Zones). One robot per zone; slots override the yard/bay they sit in. Host-only: not in the bundle fingerprint. 2026-11-28: ZONE-EAST split into EAST-N / EAST-S (the two strips left beside the slots); NORTH/OUTBOUND edge at x=3.82 (RBT-001 at EP-OUTBOUND).",
+ "zones": [
+  {
+   "code": "ZONE-INBOUND",
+   "kind": "Bay",
+   "rings": [
+    [
+     [
+      0.9,
+      1.47
+     ],
+     [
+      2.4,
+      1.47
+     ],
+     [
+      2.4,
+      3.05
+     ],
+     [
+      0.9,
+      3.05
+     ],
+     [
+      0.9,
+      1.47
+     ]
+    ]
+   ],
+   "queueEndpointCodes": [
+    "EP-QUEUE-A"
+   ],
+   "endpointCodes": [
+    "EP-INBOUND"
+   ]
+  },
+  {
+   "code": "ZONE-QUEUE-A",
+   "kind": "Slot",
+   "rings": [
+    [
+     [
+      1.45,
+      1.47
+     ],
+     [
+      2.4,
+      1.47
+     ],
+     [
+      2.4,
+      1.98
+     ],
+     [
+      1.45,
+      1.98
+     ],
+     [
+      1.45,
+      1.47
+     ]
+    ]
+   ],
+   "queueEndpointCodes": [],
+   "endpointCodes": [
+    "EP-QUEUE-A"
+   ]
+  },
+  {
+   "code": "ZONE-NORTH",
+   "kind": "Transit",
+   "rings": [
+    [
+     [
+      2.4,
+      1.85
+     ],
+     [
+      3.82,
+      1.85
+     ],
+     [
+      3.82,
+      3.05
+     ],
+     [
+      2.4,
+      3.05
+     ],
+     [
+      2.4,
+      1.85
+     ]
+    ]
+   ],
+   "queueEndpointCodes": [],
+   "endpointCodes": []
+  },
+  {
+   "code": "ZONE-OUTBOUND",
+   "kind": "Bay",
+   "rings": [
+    [
+     [
+      3.82,
+      1.83
+     ],
+     [
+      4.75,
+      1.83
+     ],
+     [
+      4.75,
+      3.05
+     ],
+     [
+      3.82,
+      3.05
+     ],
+     [
+      3.82,
+      1.83
+     ]
+    ]
+   ],
+   "queueEndpointCodes": [
+    "EP-QUEUE-B"
+   ],
+   "endpointCodes": [
+    "EP-OUTBOUND"
+   ]
+  },
+  {
+   "code": "ZONE-LANE-DOWN",
+   "kind": "Transit",
+   "rings": [
+    [
+     [
+      2.4,
+      0.07
+     ],
+     [
+      3.17,
+      0.07
+     ],
+     [
+      3.17,
+      1.85
+     ],
+     [
+      2.4,
+      1.85
+     ],
+     [
+      2.4,
+      0.07
+     ]
+    ]
+   ],
+   "queueEndpointCodes": [],
+   "endpointCodes": []
+  },
+  {
+   "code": "ZONE-LANE-UP",
+   "kind": "Transit",
+   "rings": [
+    [
+     [
+      3.17,
+      0.77
+     ],
+     [
+      3.89,
+      0.77
+     ],
+     [
+      3.89,
+      1.85
+     ],
+     [
+      3.17,
+      1.85
+     ],
+     [
+      3.17,
+      0.77
+     ]
+    ]
+   ],
+   "queueEndpointCodes": [],
+   "endpointCodes": []
+  },
+  {
+   "code": "ZONE-QI",
+   "kind": "Bay",
+   "rings": [
+    [
+     [
+      3.89,
+      0.77
+     ],
+     [
+      4.75,
+      0.77
+     ],
+     [
+      4.75,
+      1.83
+     ],
+     [
+      3.89,
+      1.83
+     ],
+     [
+      3.89,
+      0.77
+     ]
+    ]
+   ],
+   "queueEndpointCodes": [
+    "EP-QUEUE-B"
+   ],
+   "endpointCodes": [
+    "EP-QUALITY-INSPECTION"
+   ]
+  },
+  {
+   "code": "ZONE-ROOM-B",
+   "kind": "Bay",
+   "rings": [
+    [
+     [
+      0.9,
+      0.07
+     ],
+     [
+      2.4,
+      0.07
+     ],
+     [
+      2.4,
+      1.47
+     ],
+     [
+      0.9,
+      1.47
+     ],
+     [
+      0.9,
+      0.07
+     ]
+    ]
+   ],
+   "queueEndpointCodes": [],
+   "endpointCodes": [
+    "EP-SHELF-B-1",
+    "EP-SHELF-B-2"
+   ]
+  },
+  {
+   "code": "ZONE-ROOM-A",
+   "kind": "Bay",
+   "rings": [
+    [
+     [
+      0.9,
+      -1.6
+     ],
+     [
+      2.4,
+      -1.6
+     ],
+     [
+      2.4,
+      0.07
+     ],
+     [
+      0.9,
+      0.07
+     ],
+     [
+      0.9,
+      -1.6
+     ]
+    ]
+   ],
+   "queueEndpointCodes": [],
+   "endpointCodes": [
+    "EP-SHELF-A-1",
+    "EP-SHELF-A-2"
+   ]
+  },
+  {
+   "code": "ZONE-SOUTH",
+   "kind": "Transit",
+   "rings": [
+    [
+     [
+      2.4,
+      -1.6
+     ],
+     [
+      3.17,
+      -1.6
+     ],
+     [
+      3.17,
+      0.07
+     ],
+     [
+      2.4,
+      0.07
+     ],
+     [
+      2.4,
+      -1.6
+     ]
+    ]
+   ],
+   "queueEndpointCodes": [],
+   "endpointCodes": []
+  },
+  {
+   "code": "ZONE-EAST-N",
+   "kind": "Yard",
+   "queueEndpointCodes": [],
+   "endpointCodes": [],
+   "rings": [
+    [
+     [
+      3.17,
+      0.02
+     ],
+     [
+      3.85,
+      0.02
+     ],
+     [
+      3.85,
+      0.77
+     ],
+     [
+      3.17,
+      0.77
+     ],
+     [
+      3.17,
+      0.02
+     ]
+    ]
+   ]
+  },
+  {
+   "code": "ZONE-EAST-S",
+   "kind": "Yard",
+   "queueEndpointCodes": [],
+   "endpointCodes": [],
+   "rings": [
+    [
+     [
+      3.17,
+      -1.6
+     ],
+     [
+      3.85,
+      -1.6
+     ],
+     [
+      3.85,
+      -0.65
+     ],
+     [
+      3.17,
+      -0.65
+     ],
+     [
+      3.17,
+      -1.6
+     ]
+    ]
+   ]
+  },
+  {
+   "code": "ZONE-PARKING-A",
+   "kind": "Slot",
+   "rings": [
+    [
+     [
+      3.85,
+      0.02
+     ],
+     [
+      4.75,
+      0.02
+     ],
+     [
+      4.75,
+      0.77
+     ],
+     [
+      3.85,
+      0.77
+     ],
+     [
+      3.85,
+      0.02
+     ]
+    ]
+   ],
+   "queueEndpointCodes": [],
+   "endpointCodes": [
+    "EP-PARKING-A"
+   ]
+  },
+  {
+   "code": "ZONE-CHARGE",
+   "kind": "Slot",
+   "rings": [
+    [
+     [
+      3.85,
+      -0.55
+     ],
+     [
+      4.75,
+      -0.55
+     ],
+     [
+      4.75,
+      0.02
+     ],
+     [
+      3.85,
+      0.02
+     ],
+     [
+      3.85,
+      -0.55
+     ]
+    ]
+   ],
+   "queueEndpointCodes": [],
+   "endpointCodes": [
+    "EP-CHARGE"
+   ]
+  },
+  {
+   "code": "ZONE-PARKING-B",
+   "kind": "Slot",
+   "rings": [
+    [
+     [
+      3.85,
+      -1.6
+     ],
+     [
+      4.75,
+      -1.6
+     ],
+     [
+      4.75,
+      -0.55
+     ],
+     [
+      3.85,
+      -0.55
+     ],
+     [
+      3.85,
+      -1.6
+     ]
+    ]
+   ],
+   "queueEndpointCodes": [],
+   "endpointCodes": [
+    "EP-PARKING-B"
+   ]
+  },
+  {
+   "code": "ZONE-QUEUE-B",
+   "kind": "Slot",
+   "rings": [
+    [
+     [
+      3.17,
+      -0.65
+     ],
+     [
+      3.85,
+      -0.65
+     ],
+     [
+      3.85,
+      0.02
+     ],
+     [
+      3.17,
+      0.02
+     ],
+     [
+      3.17,
+      -0.65
+     ]
+    ]
+   ],
+   "queueEndpointCodes": [],
+   "endpointCodes": [
+    "EP-QUEUE-B"
+   ]
+  }
+ ]
+}

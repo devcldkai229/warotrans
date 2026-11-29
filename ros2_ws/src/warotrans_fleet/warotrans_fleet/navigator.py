@@ -40,6 +40,9 @@ class NavGoal:
     yaw: float
     # The target Endpoint's allowed distance (m) from the NAVIGATE payload; None = the navigator's own default.
     position_tolerance: Optional[float] = None
+    # False: the endpoint has no heading (shelf, INBOUND, OUTBOUND): no docking run in / align, the goal yaw is the
+    # travel heading. True: arrive on the goal yaw (parking, charger, queue point).
+    heading_required: bool = True
 
 
 @dataclass(frozen=True)

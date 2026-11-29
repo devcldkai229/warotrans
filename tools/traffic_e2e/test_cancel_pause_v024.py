@@ -20,8 +20,22 @@ from __future__ import annotations
 import json
 import time
 
-import test_flows_v024 as flows
-from test_flows_v024 import api, host, pair  # noqa: F401 - pytest fixtures
+import os
+
+# WARO_E2E_FLOWS=v027 runs the same cases on the v027 harness (any bundle via WARO_E2E_MAP, e.g. map_one_v030 + Zones).
+if os.environ.get("WARO_E2E_FLOWS", "v024") == "v027":
+    import test_flows_v027 as flows
+    from test_flows_v027 import api, host, pair  # noqa: F401 - pytest fixtures
+    # V024 shelf names -> the four-shelf maps (V027..V030).
+    EP_ALIAS = {"EP-SHELF-B": "EP-SHELF-B-1", "EP-SHELF-C": "EP-SHELF-B-2", "EP-QUEUE": "EP-QUEUE-B"}
+else:
+    import test_flows_v024 as flows
+    from test_flows_v024 import api, host, pair  # noqa: F401 - pytest fixtures
+    EP_ALIAS = {}
+
+
+def EP(code: str) -> str:
+    return EP_ALIAS.get(code, code)
 
 base = flows.base
 RESULTS: dict[str, dict] = {}
@@ -79,7 +93,7 @@ def _watch(api, pair, name: str, staff: bool = True):
 
 def _request(api, pair, moves, enqueue: bool = True):
     wh, _, _ = pair
-    return base.request(api, wh, moves, enqueue=enqueue)
+    return base.request(api, wh, [(EP(src), EP(dst)) for src, dst in moves], enqueue=enqueue)
 
 
 def _cancellation(api, tr: str) -> dict:

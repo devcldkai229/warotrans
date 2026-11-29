@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Optional
 
 from warotrans_fleet import navigation_state as nav_state
@@ -180,7 +180,7 @@ class MoveCommandHandler:
         traffic_hold_active: Callable[[], bool] = lambda: False,
         traffic_wait_active: Callable[[], bool] = lambda: False,
         max_traffic_retries: int = 30,
-        obstacle_wait_sec: float = 15.0,
+        obstacle_wait_sec: float = 8.0,  # lab 2026-11-29: report a blocked way sooner (was 15)
         hold_replan_sec: float = 6.0,
         hold_replan_max: int = 20,
         arrival_settle_sec: float = 0.0,
@@ -192,8 +192,13 @@ class MoveCommandHandler:
         arrival_max_refines: int = 0,
         goal_base_offset: Callable[[], float] = lambda: 0.0,
         fleet_hold_max_sec: float = 180.0,
+        ignore_goal_yaw: bool = False,
     ) -> None:
         self._navigator = navigator
+        # Lab 2026-11-29 (operator): endpoints have no heading any more. The robot only has to reach the position; it
+        # arrives facing the way it drove (goal yaw = heading from where it stands to the goal), with no turn on the
+        # spot and no arrival re-drive for the heading.
+        self._ignore_goal_yaw = bool(ignore_goal_yaw)
         # 2026-11-11 lab: the robot turns about a point behind the chassis centre. Nav2 drives base_footprint (that
         # point); an endpoint is where the chassis centre (base_link) must stand. The goal sent to Nav2 is therefore
         # the endpoint moved back along its heading by base_footprint→base_link x. Arrival error stays measured on
@@ -313,6 +318,8 @@ class MoveCommandHandler:
                 )
 
             target = parse_navigate_target(command.payload, map_frame=self._map_frame)
+            if not self._heading_required(target):
+                target = self._travel_heading_target(command.command_id, target)
 
             if (
                 target.map_version_code is not None
@@ -573,7 +580,8 @@ class MoveCommandHandler:
                 gx, gy = diverted
             move.nav_goal = (gx, gy, t.yaw)
             goal = NavGoal(command_id=move.command_id, frame_id=t.frame_id, x=gx, y=gy, yaw=t.yaw,
-                           position_tolerance=t.position_tolerance)
+                           position_tolerance=t.position_tolerance,
+                           heading_required=self._heading_required(t))
             self._log.info(
                 f"[Nav2GoalSent] commandId={move.command_id} frame={t.frame_id} x={gx:.3f} y={gy:.3f} "
                 f"yaw={t.yaw:.4f} endpoint=({t.x:.3f},{t.y:.3f}) timeoutSec={move.timeout_sec} "
@@ -595,6 +603,31 @@ class MoveCommandHandler:
                     f"send_goal failed: {type(exc).__name__}: {exc}",
                     nav2_status=None,
                 )
+
+    def _heading_required(self, target: NavigateTarget) -> bool:
+        """The backend says per goal (parking / charger / queue point: yes; shelf, INBOUND, OUTBOUND: no); an old
+        backend that does not say falls back to ignore_goal_yaw."""
+        if target.heading_required is not None:
+            return bool(target.heading_required)
+        return not self._ignore_goal_yaw
+
+    def _travel_heading_target(self, command_id: str, target: NavigateTarget) -> NavigateTarget:
+        """The endpoint's heading is ignored: the goal yaw becomes the direction from the robot to the goal (or the
+        robot's own heading when it already stands on it), so Nav2 never turns the robot on the spot at the end."""
+        try:
+            pose = self._arrival_pose()
+        except Exception:  # noqa: BLE001 - no pose: keep what was sent
+            pose = None
+        if pose is None:
+            return target
+        px, py, pyaw = pose
+        dist = math.hypot(target.x - px, target.y - py)
+        yaw = math.atan2(target.y - py, target.x - px) if dist > 0.05 else pyaw
+        self._log.info(
+            f"[GoalYawIgnored] commandId={command_id} endpoint yaw={target.yaw:.4f} -> travel heading {yaw:.4f} "
+            f"(distance {dist:.2f} m)"
+        )
+        return replace(target, yaw=yaw)
 
     def _nav2_goal_xy(self, x: float, y: float, yaw: float) -> tuple[float, float]:
         try:
@@ -835,10 +868,10 @@ class MoveCommandHandler:
         fields = self._arrival_error_fields(move)
         if not fields:
             return None
-        return (
-            fields["arrivalErrorXyM"] > self._arrival_xy_limit(move)
-            or fields["arrivalErrorYawRad"] > self._arrival_refine_yaw_rad
-        )
+        if fields["arrivalErrorXyM"] > self._arrival_xy_limit(move):
+            return True
+        # A goal without a heading (shelf, INBOUND, OUTBOUND): only the position counts.
+        return self._heading_required(move.target) and fields["arrivalErrorYawRad"] > self._arrival_refine_yaw_rad
 
     def _needs_refine(self, move: _ActiveMove) -> bool:
         if move.refine_count >= self._arrival_max_refines or move.cancel_reason is not None:

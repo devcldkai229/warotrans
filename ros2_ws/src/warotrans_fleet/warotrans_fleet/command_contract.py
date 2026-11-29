@@ -139,6 +139,10 @@ class NavigateTarget:
     # payload.positionTolerance (m): the target Endpoint's allowed distance. An arrival within it is accepted (no
     # arrival re-drive, no docking run in / align). None = the gateway's configured defaults.
     position_tolerance: Optional[float] = None
+    # payload.headingRequired (2026-11-29): True = the robot must stand on the endpoint's heading (parking, charger,
+    # queue point); False = only the position counts (shelves, INBOUND, OUTBOUND). None = backend did not say (old
+    # backend): the gateway's ignore_goal_yaw setting decides.
+    heading_required: Optional[bool] = None
 
 
 def extract_command_id(body: Any) -> Optional[str]:
@@ -290,6 +294,7 @@ def parse_navigate_target(payload: Mapping[str, Any], *, map_frame: str) -> Navi
         map_version_code=map_version_code or None,
         route=route,
         position_tolerance=position_tolerance,
+        heading_required=payload.get("headingRequired") if isinstance(payload.get("headingRequired"), bool) else None,
     )
 
 

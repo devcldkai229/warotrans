@@ -230,6 +230,8 @@ class SimRobot:
             # detour away from the goal is not a blocked robot).
             arrival_pose=lambda: (self.x, self.y, self.yaw) if self.localized else None,
             motion_hold_active=lambda: self.motion_hold.held,
+            # Like the gateway (2026-11-29): the backend says per goal whether the heading counts (headingRequired).
+            ignore_goal_yaw=True,
         )
         hold_log = logging.getLogger(f"sim.{code}.hold")
         self.stack.router.register(StopCommandHandler(self.motion_hold, self.stack.move.halt, self._on_motion_hold_changed, hold_log))
@@ -240,6 +242,7 @@ class SimRobot:
         self._reverse_left = 0.0
         self._reverse_done = threading.Event()
         self.step_backs: list[float] = []
+        self.step_back_turns: list[float] = []
         self.step_back = StepBackCommandHandler(
             held=lambda: self.motion_hold.held,
             busy=lambda: self.stack.move.active_command_id is not None,
@@ -250,6 +253,7 @@ class SimRobot:
             backup=self._sim_backup,
             finish=lambda cid: self.client.on_command_finished(cid),
             log=hold_log,
+            spin=self._sim_spin,
         )
         self.stack.router.register(self.step_back)
         self._threads: list[threading.Thread] = []
@@ -412,6 +416,16 @@ class SimRobot:
                 self._reverse_left = 0.0
             return "BACKUP_TIMEOUT"
         self.step_backs.append(distance)
+        return None
+
+    def _sim_spin(self, angle: float) -> Optional[str]:
+        """Guarded Spin stand-in: the gateway's traffic check, then the turn in place at once."""
+        reason = self.client.recovery_block_reason((self.x, self.y, self.yaw), "spin", 0.0)
+        if reason is not None:
+            return reason
+        with self._lock:
+            self.yaw = math.atan2(math.sin(self.yaw + angle), math.cos(self.yaw + angle))
+        self.step_back_turns.append(angle)
         return None
 
     def move_by(self, dx: float, dy: float) -> None:

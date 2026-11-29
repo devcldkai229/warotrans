@@ -13,8 +13,22 @@ from __future__ import annotations
 import json
 import time
 
-import test_flows_v024 as flows
-from test_flows_v024 import api, host, pair  # noqa: F401 - pytest fixtures
+import os
+
+# WARO_E2E_FLOWS=v027 runs the same cases on the v027 harness (any bundle via WARO_E2E_MAP, e.g. map_one_v030 + Zones).
+if os.environ.get("WARO_E2E_FLOWS", "v024") == "v027":
+    import test_flows_v027 as flows
+    from test_flows_v027 import api, host, pair  # noqa: F401 - pytest fixtures
+    # V024 shelf names -> the four-shelf maps (V027..V030).
+    EP_ALIAS = {"EP-SHELF-B": "EP-SHELF-B-1", "EP-SHELF-C": "EP-SHELF-B-2", "EP-QUEUE": "EP-QUEUE-B"}
+else:
+    import test_flows_v024 as flows
+    from test_flows_v024 import api, host, pair  # noqa: F401 - pytest fixtures
+    EP_ALIAS = {}
+
+
+def EP(code: str) -> str:
+    return EP_ALIAS.get(code, code)
 
 base = flows.base
 JOBS = "/api/workflow-execution/jobs"
@@ -60,10 +74,10 @@ def _sim(pair, robot_id: str):
     return pair[1] if pair[1].robot_id == robot_id else pair[2]
 
 
-def test_PR_A_self_evacuation_then_a_second_robot_delivers_on_the_same_job(api, pair):
+def test_PR_A_broken_robot_unloaded_carried_away_then_a_second_robot_delivers_on_the_same_job(api, pair):
     flows._free_both_or_explain(api, pair[1], pair[2], "PR-A")
     eps = base.endpoints()
-    tr, jobs = base.request(api, pair[0], [("EP-INBOUND", "EP-SHELF-B")])
+    tr, jobs = base.request(api, pair[0], [(EP("EP-INBOUND"), EP("EP-SHELF-B"))])
     job_id = jobs[0]
     w = base.Watch(api, [pair[1], pair[2]], "PR-A").start()
     paused = {}
@@ -92,22 +106,31 @@ def test_PR_A_self_evacuation_then_a_second_robot_delivers_on_the_same_job(api, 
     allowed, reason = _allowed(rec, "ASSIGN")
     assert not allowed and reason == "recovery_source_not_secured", (allowed, reason)
 
-    # Technician: assessment, self-evacuation to the free recovery point (QUEUE).
+    # The one flow (lab 2026-11-29): the technician confirms the robot cannot move (it is held), staff scan the cargo off
+    # it and carry it to a free parking place, where it sets its place (LOCALIZE); then a second robot takes the cargo.
     rec = api.call("POST", f"{JOBS}/{job_id}/recovery/assessment",
-                   {**_ref(rec), "result": "SELF_EVACUATION_APPROVED", "checklist": CHECKLIST, "note": "e2e"})["recovery"]
-    # On V024 the parking column is a dead end with the queue point below it: a failed robot driven into it would block
-    # the rescue robot. It stays where it failed (secured there); the rescue robot comes to the queue point.
+                   {**_ref(rec), "result": "MANUAL_RECOVERY_REQUIRED", "checklist": [{"item": "Motor or driver", "ok": False}],
+                    "note": "e2e: drive fault"})["recovery"]
+    assert rec["assessment"]["result"] == "MANUAL_RECOVERY_REQUIRED", rec["assessment"]
+    scans = [{"containerId": c["containerId"], "barcode": c["barcode"]} for c in rec["containers"]]
+    rec = api.call("POST", f"{JOBS}/{job_id}/recovery/unload-confirm",
+                   {**_ref(rec), "scans": scans, "holder": "STAFF", "note": "e2e: staff took the cargo off"})["recovery"]
+    assert all(c["holderType"] == "STAFF" for c in rec["containers"]), rec["containers"]
     source_points = api.call("GET", f"{JOBS}/{job_id}/recovery/endpoint-candidates?for=SOURCE")["items"]
     steps["sourcePoints"] = [(p["code"], p["pathMeters"], p["unsuitable"]) for p in source_points]
-    rec = api.call("POST", f"{JOBS}/{job_id}/recovery/source-secure", {**_ref(rec), "note": "e2e: held where it failed"})["recovery"]
-    assert rec["phase"] == "SOURCE_SECURED", rec["phase"]
+    park = next(p for p in source_points if p["unsuitable"] in (None, "failed_robot_there", "no_path"))
+    px, py = eps[park["code"]][1], eps[park["code"]][2]
+    failed.move_by(px - failed.x, py - failed.y)  # carried there by hand
+    rec = api.call("POST", f"{JOBS}/{job_id}/recovery/source-carried",
+                   {**_ref(rec), "endpointId": park["endpointId"], "note": "e2e: carried by hand"})["recovery"]
+    assert rec["phase"] == "SOURCE_SECURED" and rec["sourceEndpointId"] == park["endpointId"], rec
+    steps["carriedTo"] = park["code"]
 
     # Floor: the second robot to the best free transfer point, never the failed robot's place.
     targets = api.call("GET", f"{JOBS}/{job_id}/recovery/endpoint-candidates?for=TARGET")["items"]
     steps["targetPoints"] = [(p["code"], p["pathMeters"], p["unsuitable"]) for p in targets]
-    assert rec["sourceEndpointId"] is None  # the failed robot did not move
     target = next(p for p in targets if p["unsuitable"] is None)
-    assert target["code"] == "EP-QUEUE", targets  # the recovery point is the queue point
+    assert target["endpointId"] != park["endpointId"], targets  # never where the failed robot stands
     rec = api.call("POST", f"{JOBS}/{job_id}/recovery/assign",
                    {**_ref(rec), "robotId": other.robot_id, "endpointId": target["endpointId"]})["recovery"]
     assert rec["phase"] == "TARGET_EN_ROUTE", rec["phase"]

@@ -158,13 +158,22 @@ STEP_BACK_MAX_M = 0.50
 # One guarded BackUp at a time: recovery_guard (max_backup_m 0.12) and the gateway's traffic check
 # (recovery_backup_check_m 0.12) each authorize this much; a longer step back is several of them in a row.
 STEP_BACK_PIECE_M = 0.10
+# The turn in place after backing off (turnRad, + = left), away from the other robot (lab 2026-11-29).
+STEP_BACK_MAX_TURN_RAD = 1.2
 
 
-def step_back_poses(pose: tuple[float, float, float], distance: float, spacing: float = 0.05) -> list[tuple[float, float, float]]:
-    """The straight reverse line from ``pose`` (the robot keeps its heading), as plan poses for the traffic proposal."""
+def step_back_poses(
+    pose: tuple[float, float, float], distance: float, spacing: float = 0.05, turn: float = 0.0
+) -> list[tuple[float, float, float]]:
+    """The straight reverse line from ``pose`` (the robot keeps its heading), as plan poses for the traffic proposal; with
+    a ``turn`` the last pose is repeated with the heading it turns to (a turn in place covers the same cells)."""
     x, y, yaw = pose
     n = max(1, math.ceil(distance / spacing))
-    return [(x - distance * k / n * math.cos(yaw), y - distance * k / n * math.sin(yaw), yaw) for k in range(n + 1)]
+    poses = [(x - distance * k / n * math.cos(yaw), y - distance * k / n * math.sin(yaw), yaw) for k in range(n + 1)]
+    if abs(turn) > 1e-3:
+        ex, ey, _ = poses[-1]
+        poses.append((ex, ey, math.atan2(math.sin(yaw + turn), math.cos(yaw + turn))))
+    return poses
 
 
 class StepBackCommandHandler:
@@ -189,6 +198,7 @@ class StepBackCommandHandler:
         backup: Callable[[float, float], Optional[str]],
         finish: Callable[[str], None],
         log: LogSink,
+        spin: Optional[Callable[[float], Optional[str]]] = None,
         grant_timeout_sec: float = 15.0,
         sleep: Callable[[float], None] = time.sleep,
         monotonic: Callable[[], float] = time.monotonic,
@@ -200,6 +210,7 @@ class StepBackCommandHandler:
         self._propose = propose
         self._grant_ready = grant_ready
         self._backup = backup
+        self._spin = spin
         self._finish = finish
         self._log = log
         self._grant_timeout = grant_timeout_sec
@@ -216,8 +227,13 @@ class StepBackCommandHandler:
         try:
             distance = float(command.payload.get("distanceM"))
             speed = float(command.payload.get("speedMps") or 0.08)
+            turn = float(command.payload.get("turnRad") or 0.0)
         except (TypeError, ValueError):
             raise CommandRejected(REASON_INVALID_PAYLOAD, "distanceM required") from None
+        if not (abs(turn) <= STEP_BACK_MAX_TURN_RAD):
+            raise CommandRejected(REASON_INVALID_PAYLOAD, f"turnRad <= {STEP_BACK_MAX_TURN_RAD}")
+        if self._spin is None:
+            turn = 0.0  # no guarded spin on this robot: back straight only
         if not (STEP_BACK_MIN_M <= distance <= STEP_BACK_MAX_M) or not (0.0 < speed <= 0.15):
             raise CommandRejected(REASON_INVALID_PAYLOAD, f"distanceM {STEP_BACK_MIN_M}-{STEP_BACK_MAX_M}, speedMps <= 0.15")
         pose = self._pose()
@@ -227,9 +243,9 @@ class StepBackCommandHandler:
         self.active = command_id
 
         def _run() -> None:
-            done, stopped_by = 0.0, None
+            done, stopped_by, turned, turn_stopped_by = 0.0, None, 0.0, None
             try:
-                self._propose(step_back_poses(pose, distance), command_id)
+                self._propose(step_back_poses(pose, distance, turn=turn), command_id)
                 deadline = self._monotonic() + self._grant_timeout
                 while not self._grant_ready(command_id):
                     if self._held():
@@ -247,14 +263,25 @@ class StepBackCommandHandler:
                     stopped_by = self._backup(piece, speed)
                     if stopped_by is None:
                         done += piece
+                # Then turn away from the other robot (guarded spin: floor around it, traffic grant), so the next plan
+                # leaves the line the two met on. A refused turn still counts as a step back.
+                if stopped_by is None and done > 0.0 and abs(turn) > 1e-3 and self._spin is not None and not self._held():
+                    turn_stopped_by = self._spin(turn)
+                    if turn_stopped_by is None:
+                        turned = turn
             except Exception as exc:  # noqa: BLE001 - reported, never left running
                 stopped_by = f"INTERNAL_ERROR:{exc!r}"[:120]
             finally:
                 self._finish(command_id)
                 self.active = None
             result = {"distanceM": round(done, 3), "requestedM": distance, "stoppedBy": stopped_by}
+            if abs(turn) > 1e-3:
+                result.update({"turnedRad": round(turned, 3), "requestedTurnRad": turn, "turnStoppedBy": turn_stopped_by})
             if done > 0.0:
-                self._log.info(f"[StepBack] {command_id} backed {done:.2f}/{distance:.2f} m stoppedBy={stopped_by}")
+                self._log.info(
+                    f"[StepBack] {command_id} backed {done:.2f}/{distance:.2f} m stoppedBy={stopped_by}"
+                    f" turned {turned:+.2f}/{turn:+.2f} rad turnStoppedBy={turn_stopped_by}"
+                )
                 session.complete(OUTCOME_SUCCEEDED, result=result)
             else:
                 self._log.warning(f"[StepBack] {command_id} did not move: {stopped_by}")

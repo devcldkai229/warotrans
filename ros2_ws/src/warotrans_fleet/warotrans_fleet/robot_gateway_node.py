@@ -115,6 +115,9 @@ class RobotGatewayNode(Node):
         self.declare_parameter("arrival_max_refines", 0)
         self.declare_parameter("arrival_refine_xy_m", 0.05)
         self.declare_parameter("arrival_refine_yaw_rad", 0.087)
+        # Lab 2026-11-29 (operator): endpoints have no heading. True = the robot only has to reach the position (goal
+        # yaw = its travel heading, no docking run in / align, no heading re-drive). False = the old docking behaviour.
+        self.declare_parameter("ignore_goal_yaw", True)
         # Nav2 drives nav2_base_frame (the turning centre); endpoints are for base_frame (the chassis centre). Goals
         # are moved back and proposed plans forward by the x offset between them: < 0 reads it from TF, else fixed.
         self.declare_parameter("nav2_base_frame", "base_footprint")
@@ -445,6 +448,7 @@ class RobotGatewayNode(Node):
             arrival_refine_yaw_rad=self._float_param("arrival_refine_yaw_rad"),
             arrival_max_refines=int(self.get_parameter("arrival_max_refines").value),
             goal_base_offset=self._goal_base_offset,
+            ignore_goal_yaw=bool(self.get_parameter("ignore_goal_yaw").value),
         )
         self._commands.move.fleet_robot_ahead = self._fleet_robot_ahead
         self._register_control_commands()
@@ -905,6 +909,9 @@ class RobotGatewayNode(Node):
         from warotrans_fleet.control_command_handlers import StepBackCommandHandler
 
         self._step_back_client = ActionClient(self, BackUp, "guarded_backup")
+        from nav2_msgs.action import Spin
+
+        self._step_back_spin_client = ActionClient(self, Spin, "guarded_spin")
 
         def propose(poses, command_id: str) -> None:
             client = self._semantic_client
@@ -930,9 +937,10 @@ class RobotGatewayNode(Node):
             backup=self._guarded_backup_blocking,
             finish=finish,
             log=self.get_logger(),
+            spin=self._guarded_spin_blocking,
         )
         router.register(self._step_back)
-        self.get_logger().info("STEP_BACK ready (guarded_backup, pieces of 0.10 m)")
+        self.get_logger().info("STEP_BACK ready (guarded_backup, pieces of 0.10 m; then guarded_spin away)")
 
     def _guarded_backup_blocking(self, distance: float, speed: float) -> Optional[str]:
         """One guarded BackUp from a worker thread (the executor keeps spinning): None when it succeeded, else why not."""
@@ -967,6 +975,39 @@ class RobotGatewayNode(Node):
             return "GUARDED_BACKUP_TIMEOUT"
         status = done.result().status
         return None if status == 4 else f"GUARDED_BACKUP_STATUS_{status}"
+
+    def _guarded_spin_blocking(self, angle: float) -> Optional[str]:
+        """One guarded Spin (turn in place by ``angle`` rad, + = left) from a worker thread: None when done, else why not."""
+        import threading as _threading
+
+        from builtin_interfaces.msg import Duration
+        from nav2_msgs.action import Spin
+
+        client = self._step_back_spin_client
+        if not client.wait_for_server(timeout_sec=2.0):
+            return "GUARDED_SPIN_UNAVAILABLE"
+        goal = Spin.Goal()
+        goal.target_yaw = float(angle)
+        allowance = abs(angle) / 0.3 + 4.0
+        goal.time_allowance = Duration(sec=int(allowance), nanosec=0)
+
+        def wait(future, timeout: float) -> bool:
+            event = _threading.Event()
+            future.add_done_callback(lambda _f: event.set())
+            return event.wait(timeout) and future.done()
+
+        sent = client.send_goal_async(goal)
+        if not wait(sent, 3.0):
+            return "GUARDED_SPIN_NO_ANSWER"
+        handle = sent.result()
+        if handle is None or not handle.accepted:
+            return "GUARDED_SPIN_REFUSED"
+        done = handle.get_result_async()
+        if not wait(done, allowance + 3.0):
+            handle.cancel_goal_async()
+            return "GUARDED_SPIN_TIMEOUT"
+        status = done.result().status
+        return None if status == 4 else f"GUARDED_SPIN_STATUS_{status}"
 
     def _register_system_actions(self, router) -> None:
         from warotrans_fleet.system_actions import SystemActionHandler, parse_action_list

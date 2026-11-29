@@ -90,7 +90,7 @@ def _queue_staggered(w: World, name: str, make_jobs) -> dict:
 
 def H1(w):
     """1 INBOUND request, 6 boxes, 2 per shelf, through QUALITY-INSPECTION: two trips of 3, both robots."""
-    return _home_after(w, "H1", _queue_staggered(w, "H1", lambda: _inbound(w, ["A-1", "A-1", "A-2", "A-2", "B-1", "B-1"], "H1", qi=True)))
+    return _home_after(w, "H1", _queue_all(w, "H1", _inbound(w, ["A-1", "A-1", "A-2", "A-2", "B-1", "B-1"], "H1", qi=True)))
 
 
 def H2(w):

@@ -169,49 +169,28 @@ def stop_robot(w: World, code: str, why: str) -> None:
 
 
 def secure_flow(w: World, job: str, mode: str, verify: str | None) -> dict:
-    """Technician side. mode: SELF_EVAC (assess OK, drive to a free parking place, secure) / MANUAL (offline)."""
+    """The one payload-recovery flow (lab 2026-11-29), whatever the fault: the technician confirms the robot cannot move
+    (held), staff claim the case, scan the cargo off it and carry it to the first free parking place, where it sets its
+    place (LOCALIZE). ``mode`` / ``verify`` are kept for the callers; the robot never drives itself any more."""
     r = rec_get(w, job)
     say(f"recovery case open: phase={r['phase']} fault=({r['fault'].get('x')}, {r['fault'].get('y')}) "
-        f"online={r['fault'].get('robotOnline')} containers={[c['barcode'] for c in r['containers']]}")
-    if mode == "SELF_EVAC":
-        r = w.api.call("POST", f"{JOBS}/{job}/recovery/assessment",
-                       {**ref(r), "result": "SELF_EVACUATION_APPROVED", "checklist": CHECKLIST, "note": "lab: robot can drive"})["recovery"]
-        cands = w.api.call("GET", f"{JOBS}/{job}/recovery/endpoint-candidates?for=SOURCE")["items"]
-        say("failed-robot points: " + ", ".join(f"{p['code']}({p['pathMeters']}m{', ' + p['unsuitable'] if p['unsuitable'] else ''})" for p in cands))
-        free = next((p for p in cands if p["unsuitable"] is None), None)
-        if free:
-            r = w.api.call("POST", f"{JOBS}/{job}/recovery/source-evacuate", {**ref(r), "endpointId": free["endpointId"]})["recovery"]
-            say(f"{FAILED} self-evacuates with its cargo to {free['code']}")
-            end = time.time() + 240
-            while time.time() < end:
-                time.sleep(2)
-                r = rec_get(w, job)
-                try:
-                    r = w.api.call("POST", f"{JOBS}/{job}/recovery/source-secure", {**ref(r), "note": f"lab: arrived at {free['code']}"})["recovery"]
-                    break
-                except AssertionError as exc:
-                    if "recovery_source_not_arrived" not in str(exc):
-                        raise
-            else:
-                raise AssertionError("failed robot did not reach its recovery point")
-        else:
-            r = w.api.call("POST", f"{JOBS}/{job}/recovery/source-secure", {**ref(r), "note": "lab: secured where it stands"})["recovery"]
-    else:
-        r = w.api.call("POST", f"{JOBS}/{job}/recovery/assessment",
-                       {**ref(r), "result": "MANUAL_RECOVERY_REQUIRED", "checklist": [{"item": "Connection is stable", "ok": False}],
-                        "note": "lab: robot unreachable"})["recovery"]
-        if verify == "ENDPOINT":
-            ep = r.get("faultEndpointId") or None
-            x, y = r["fault"]["x"], r["fault"]["y"]
-            near = min(w.eps.items(), key=lambda e: math.hypot(e[1][1] - x, e[1][2] - y))
-            r = w.api.call("POST", f"{JOBS}/{job}/recovery/verify-location", {**ref(r), "endpointId": ep or near[1][0]})["recovery"]
-            say(f"technician confirms {FAILED} stands at {near[0]}")
-        else:
-            r = w.api.call("POST", f"{JOBS}/{job}/recovery/verify-location", {**ref(r), "x": r["fault"]["x"], "y": r["fault"]["y"]})["recovery"]
-            say(f"technician accepts the last known pose ({r['fault']['x']:.2f}, {r['fault']['y']:.2f})")
-        r = w.api.call("POST", f"{JOBS}/{job}/recovery/source-secure", {**ref(r), "note": "lab: robot off, secured"})["recovery"]
+        f"online={r['fault'].get('robotOnline')} containers={[c['barcode'] for c in r['containers']]} (fault mode {mode})")
+    r = w.api.call("POST", f"{JOBS}/{job}/recovery/assessment",
+                   {**ref(r), "result": "MANUAL_RECOVERY_REQUIRED", "checklist": [{"item": "Motor or driver", "ok": False}],
+                    "note": "lab: the robot cannot move"})["recovery"]
+    if not r.get("claimedBy"):
+        r = w.api.call("POST", f"{JOBS}/{job}/recovery/claim", ref(r))["recovery"]
+    scans = [{"containerId": c["containerId"], "barcode": c["barcode"]} for c in r["containers"]]
+    r = w.api.call("POST", f"{JOBS}/{job}/recovery/unload-confirm",
+                   {**ref(r), "scans": scans, "holder": "STAFF", "note": "lab: staff took the boxes off"})["recovery"]
+    cands = w.api.call("GET", f"{JOBS}/{job}/recovery/endpoint-candidates?for=SOURCE")["items"]
+    say("parking places: " + ", ".join(f"{p['code']}({p['pathMeters']}m{', ' + p['unsuitable'] if p['unsuitable'] else ''})" for p in cands))
+    park = next(p for p in cands if p["unsuitable"] in (None, "failed_robot_there", "no_path"))
+    say(f"staff carry {FAILED} to {park['code']} by hand")
+    r = w.api.call("POST", f"{JOBS}/{job}/recovery/source-carried",
+                   {**ref(r), "endpointId": park["endpointId"], "note": "lab: carried by hand"})["recovery"]
     assert r["phase"] == "SOURCE_SECURED", r["phase"]
-    say(f"{FAILED} secured (phase SOURCE_SECURED)")
+    say(f"{FAILED} carried to {park['code']} and localized there (phase SOURCE_SECURED)")
     return r
 
 
@@ -222,9 +201,10 @@ def rescue(run: Run, job: str, unload_first: bool) -> dict:
               2400, f"{RESCUER} to finish its own trips")
     say(f"{RESCUER} finished its own trips -> starts the rescue")
     r = rec_get(w, job)
-    r = w.api.call("POST", f"{JOBS}/{job}/recovery/claim", ref(r))["recovery"]
+    if not r.get("claimedBy"):
+        r = w.api.call("POST", f"{JOBS}/{job}/recovery/claim", ref(r))["recovery"]
     scans = [{"containerId": c["containerId"], "barcode": c["barcode"]} for c in r["containers"]]
-    if unload_first:
+    if unload_first and any(c["holderType"] == "ROBOT" for c in r["containers"]):
         r = w.api.call("POST", f"{JOBS}/{job}/recovery/unload-confirm",
                        {**ref(r), "scans": scans, "holder": "STAFF", "note": "lab: staff took the boxes off"})["recovery"]
         say(f"staff took {len(scans)} box(es) off {FAILED}: holders {[c['holderType'] for c in r['containers']]}")
