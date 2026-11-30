@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import sys
 import threading
 import time
@@ -49,6 +50,49 @@ class Step:
     x: float
     y: float
     gate_open: bool
+
+
+# Nav2's local planner (RPP use_collision_detection) on the local costmap, where the fleet layer marks the other robot's
+# body (+2 cm) LETHAL: it does not drive into another robot, it stands and waits (lab 2026-11-30: two robots nose to nose
+# in a yard stood until the NAVIGATE timed out). WARO_E2E_NAV_COLLISION=0 turns it off (the older, gate-only sim).
+NAV_COLLISION = os.environ.get("WARO_E2E_NAV_COLLISION", "1") != "0"
+NAV_LOOKAHEAD_M = 0.20
+NAV_STOP_GAP_M = 0.03
+
+
+def body_corners(x: float, y: float, yaw: float, half_l: float, half_w: float, offset: float = 0.0) -> list[tuple[float, float]]:
+    c, s = math.cos(yaw), math.sin(yaw)
+    cx, cy = x + offset * c, y + offset * s
+    return [(cx + c * lx - s * ly, cy + s * lx + c * ly)
+            for lx, ly in ((half_l, half_w), (-half_l, half_w), (-half_l, -half_w), (half_l, -half_w))]
+
+
+def _seg_dist(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    vx, vy = bx - ax, by - ay
+    ln = vx * vx + vy * vy
+    t = 0.0 if ln <= 0 else max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / ln))
+    return math.hypot(px - (ax + t * vx), py - (ay + t * vy))
+
+
+def body_gap(a: list[tuple[float, float]], b: list[tuple[float, float]]) -> float:
+    """Smallest distance between two rectangles (0 when they touch or overlap)."""
+    def separated() -> bool:
+        for poly in (a, b):
+            for i in range(4):
+                (x1, y1), (x2, y2) = poly[i], poly[(i + 1) % 4]
+                nx, ny = y2 - y1, x1 - x2
+                pa = [nx * x + ny * y for x, y in a]
+                pb = [nx * x + ny * y for x, y in b]
+                if max(pa) < min(pb) or max(pb) < min(pa):
+                    return True
+        return False
+    if not separated():
+        return 0.0
+    best = 1e9
+    for i in range(4):
+        for j in range(4):
+            best = min(best, _seg_dist(*a[i], *b[j], *b[(j + 1) % 4]), _seg_dist(*b[j], *a[i], *a[(i + 1) % 4]))
+    return best
 
 
 class StraightLineNav:
@@ -155,11 +199,39 @@ class StraightLineNav:
             return
         self.blocked_since = None
         d = min(leg, speed * dt)
-        self._robot.move_by((tx - self._robot.x) / leg * d, (ty - self._robot.y) / leg * d)
+        ux, uy = (tx - self._robot.x) / leg, (ty - self._robot.y) / leg
+        if self._robot.robot_in_the_way(ux, uy, forward=True):
+            self._robot.nav_blocked_ticks += 1
+            return  # Nav2 stands behind the other robot (no progress, no abort: "waiting behind a robot")
+        self._robot.move_by(ux * d, uy * d)
         cb.on_feedback(NavFeedback(distance_remaining=remaining, number_of_recoveries=0))
 
 
 class SimRobot:
+    #: Every sim robot of this process (the fleet layer of each robot sees the others).
+    REGISTRY: list["SimRobot"] = []
+
+    def corners(self, x: Optional[float] = None, y: Optional[float] = None, yaw: Optional[float] = None) -> list[tuple[float, float]]:
+        return body_corners(self.x if x is None else x, self.y if y is None else y, self.yaw if yaw is None else yaw,
+                            self.half_l, self.half_w, self.offset)
+
+    def robot_in_the_way(self, ux: float, uy: float, forward: bool) -> bool:
+        """Nav2 / the guarded BackUp would not drive on: another robot's body within NAV_STOP_GAP_M of where this body is
+        NAV_LOOKAHEAD_M on, and closer than now."""
+        if not NAV_COLLISION:
+            return False
+        yaw = math.atan2(uy, ux) if forward else self.yaw
+        ahead = self.corners(self.x + ux * NAV_LOOKAHEAD_M, self.y + uy * NAV_LOOKAHEAD_M, yaw)
+        now = self.corners()
+        for other in SimRobot.REGISTRY:
+            if other is self or other._stop.is_set() or not other.localized:
+                continue
+            theirs = other.corners()
+            g_next = body_gap(ahead, theirs)
+            if g_next < NAV_STOP_GAP_M and g_next < body_gap(now, theirs) - 1e-4:
+                return True
+        return False
+
     def __init__(
         self,
         *,
@@ -178,6 +250,13 @@ class SimRobot:
     ) -> None:
         self.path_provider = path_provider
         self.code, self.x, self.y, self.yaw = code, x, y, 0.0
+        # Bodies as in the RealRobot profile: R2 = RBT-002 (0.27 x 0.24), any other = RBT-001 (0.32 x 0.26, +5 cm).
+        if code.endswith("-R2"):
+            self.half_l, self.half_w, self.offset = 0.135, 0.12, 0.0
+        else:
+            self.half_l, self.half_w, self.offset = 0.16, 0.13, 0.05
+        self.nav_blocked_ticks = 0
+        SimRobot.REGISTRY.append(self)
         self.prefix, self.map_code = prefix.rstrip("/"), map_code
         self.speed, self.progress_timeout_sec = speed, progress_timeout_sec
         self.seq = SequenceClock()
@@ -387,7 +466,7 @@ class SimRobot:
             gate_open = self._gate.decide(time.monotonic()).forward and not self.motion_hold.held
             self._tick_ok = ok
             if self._reverse_left > 0.0:
-                if gate_open:
+                if gate_open and not self.robot_in_the_way(-math.cos(self.yaw), -math.sin(self.yaw), forward=False):
                     d = min(self._reverse_left, 0.08 * 0.05)
                     self.x -= d * math.cos(self.yaw)
                     self.y -= d * math.sin(self.yaw)
@@ -423,6 +502,12 @@ class SimRobot:
         reason = self.client.recovery_block_reason((self.x, self.y, self.yaw), "spin", 0.0)
         if reason is not None:
             return reason
+        if NAV_COLLISION:
+            # The guarded spin checks the floor around it (lidar): no turn that swings the body into another robot.
+            for k in range(1, 7):
+                turned = self.corners(yaw=self.yaw + angle * k / 6)
+                if any(o is not self and not o._stop.is_set() and body_gap(turned, o.corners()) < 0.02 for o in SimRobot.REGISTRY):
+                    return "SPIN_BLOCKED_BY_ROBOT"
         with self._lock:
             self.yaw = math.atan2(math.sin(self.yaw + angle), math.cos(self.yaw + angle))
         self.step_back_turns.append(angle)

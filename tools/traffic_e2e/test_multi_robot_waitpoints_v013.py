@@ -31,6 +31,17 @@ from pathlib import Path
 import pytest
 
 from harness import PREFIX, ROBOT_REPO, Api, Host, wait_for
+
+# WARO_E2E_SIM_LOG=<file>: the sim robots' gateway log (move handler, traffic client, STOP / CANCEL handling) at INFO,
+# which otherwise goes nowhere (sim 2026-11-30: no robot-side log to tell why a closed NAVIGATE stayed "running").
+if os.environ.get("WARO_E2E_SIM_LOG"):
+    import logging as _logging
+
+    _handler = _logging.FileHandler(os.environ["WARO_E2E_SIM_LOG"], encoding="utf-8")
+    _handler.setFormatter(_logging.Formatter("%(asctime)s.%(msecs)03d %(name)s %(levelname)s %(message)s", "%H:%M:%S"))
+    _sim_log = _logging.getLogger("sim")
+    _sim_log.setLevel(_logging.INFO)
+    _sim_log.addHandler(_handler)
 from map_paths import MapPaths
 from sim_robot import SimRobot
 
@@ -192,6 +203,10 @@ def body_gap(a: tuple[float, float, float], b: tuple[float, float, float]) -> fl
     return best
 
 
+# Two robots both still, both with work, bodies closer than this: a face-off (Watch.face_offs).
+FACE_OFF_GAP_M = 0.45
+
+
 class Watch:
     """Safety and stopping places, sampled at 20 Hz in the background; the main loop plays the floor staff."""
 
@@ -214,6 +229,11 @@ class Watch:
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._busy = {s.code: False for s in sims}
         self.both_busy_s = 0.0  # both robots had work at the same time (two trips in parallel)
+        # Face-offs (2026-11-30): both robots still, both with work, bodies closer than FACE_OFF_GAP_M: how long each
+        # lasted (a deadlock being parted) and how close they stood.
+        self.face_offs: list[dict] = []
+        self._face_since: float | None = None
+        self._face_gap = math.inf
 
     # -- background
     def start(self) -> "Watch":
@@ -264,6 +284,16 @@ class Watch:
                 self.both_moving_s += 0.05
             a, b = self.sims
             gap = body_gap((a.x, a.y, a.yaw), (b.x, b.y, b.yaw))
+            facing = not any(moving) and gap < FACE_OFF_GAP_M and all(self._busy.values())
+            if facing:
+                if self._face_since is None:
+                    self._face_since, self._face_gap = now, gap
+                self._face_gap = min(self._face_gap, gap)
+            elif self._face_since is not None:
+                if now - self._face_since >= 1.0:
+                    self.face_offs.append({"seconds": round(now - self._face_since, 1), "gapM": round(self._face_gap, 3),
+                                           "at": ((round(a.x, 2), round(a.y, 2)), (round(b.x, 2), round(b.y, 2)))})
+                self._face_since = None
             if gap < self.min_gap:
                 self.min_gap, self.min_gap_at = gap, ((round(a.x, 2), round(a.y, 2)), (round(b.x, 2), round(b.y, 2)))
             tick += 1
@@ -346,6 +376,7 @@ class Watch:
         (ARTIFACTS / f"{self.name}.json").write_text(json.dumps({
             "minBodyGapM": round(self.min_gap, 3), "minGapAt": self.min_gap_at, "moved": self.moved,
             "bothMovingSeconds": round(self.both_moving_s, 1), "bothBusySeconds": round(self.both_busy_s, 1), "stops": self.stops, "notes": self.notes,
+            "faceOffs": self.face_offs,
             "capacityBreaches": self.capacity_breaches, "timeline": self.timeline}, indent=1), encoding="utf-8")
 
     def assert_safe(self) -> None:
@@ -358,7 +389,8 @@ class Watch:
         lines = [f"[{self.name}] min body gap {self.min_gap:.3f} m at {self.min_gap_at}; moved "
                  f"{ {k[-2:]: round(v, 2) for k, v in self.moved.items()} } m; both moving {self.both_moving_s:.1f} s; "
                  f"both with work {self.both_busy_s:.1f} s; "
-                 f"handovers {self.confirmations}"]
+                 f"handovers {self.confirmations}; face-offs {len(self.face_offs)}"
+                 f"{' longest %.1f s' % max(f['seconds'] for f in self.face_offs) if self.face_offs else ''}"]
         for st in self.stops:
             lines.append(f"   stop {st['robot']} {st['seconds']:>5}s {'(job)' if st['busy'] else '(idle)'} {st['place']}")
         return "\n".join(lines)

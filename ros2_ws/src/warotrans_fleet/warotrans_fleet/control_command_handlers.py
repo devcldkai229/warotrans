@@ -160,19 +160,28 @@ STEP_BACK_MAX_M = 0.50
 STEP_BACK_PIECE_M = 0.10
 # The turn in place after backing off (turnRad, + = left), away from the other robot (lab 2026-11-29).
 STEP_BACK_MAX_TURN_RAD = 1.2
+# Backing on after the turn (thenBackM), at the new heading: a sideways shift out of the other robot's way (lab
+# 2026-11-30: backing straight off and turning in place left the robot on the line the other one had to drive along).
+STEP_BACK_MAX_THEN_M = 0.40
 
 
 def step_back_poses(
-    pose: tuple[float, float, float], distance: float, spacing: float = 0.05, turn: float = 0.0
+    pose: tuple[float, float, float], distance: float, spacing: float = 0.05, turn: float = 0.0, then_back: float = 0.0
 ) -> list[tuple[float, float, float]]:
     """The straight reverse line from ``pose`` (the robot keeps its heading), as plan poses for the traffic proposal; with
-    a ``turn`` the last pose is repeated with the heading it turns to (a turn in place covers the same cells)."""
+    a ``turn`` the last pose is repeated with the heading it turns to (a turn in place covers the same cells), and with
+    ``then_back`` the reverse line on from there at that heading."""
     x, y, yaw = pose
     n = max(1, math.ceil(distance / spacing))
     poses = [(x - distance * k / n * math.cos(yaw), y - distance * k / n * math.sin(yaw), yaw) for k in range(n + 1)]
     if abs(turn) > 1e-3:
         ex, ey, _ = poses[-1]
-        poses.append((ex, ey, math.atan2(math.sin(yaw + turn), math.cos(yaw + turn))))
+        turned = math.atan2(math.sin(yaw + turn), math.cos(yaw + turn))
+        poses.append((ex, ey, turned))
+        if then_back > 1e-3:
+            m = max(1, math.ceil(then_back / spacing))
+            poses.extend((ex - then_back * k / m * math.cos(turned), ey - then_back * k / m * math.sin(turned), turned)
+                         for k in range(1, m + 1))
     return poses
 
 
@@ -228,12 +237,17 @@ class StepBackCommandHandler:
             distance = float(command.payload.get("distanceM"))
             speed = float(command.payload.get("speedMps") or 0.08)
             turn = float(command.payload.get("turnRad") or 0.0)
+            then_back = float(command.payload.get("thenBackM") or 0.0)
         except (TypeError, ValueError):
             raise CommandRejected(REASON_INVALID_PAYLOAD, "distanceM required") from None
         if not (abs(turn) <= STEP_BACK_MAX_TURN_RAD):
             raise CommandRejected(REASON_INVALID_PAYLOAD, f"turnRad <= {STEP_BACK_MAX_TURN_RAD}")
+        if not (0.0 <= then_back <= STEP_BACK_MAX_THEN_M):
+            raise CommandRejected(REASON_INVALID_PAYLOAD, f"thenBackM 0-{STEP_BACK_MAX_THEN_M}")
         if self._spin is None:
             turn = 0.0  # no guarded spin on this robot: back straight only
+        if abs(turn) <= 1e-3:
+            then_back = 0.0
         if not (STEP_BACK_MIN_M <= distance <= STEP_BACK_MAX_M) or not (0.0 < speed <= 0.15):
             raise CommandRejected(REASON_INVALID_PAYLOAD, f"distanceM {STEP_BACK_MIN_M}-{STEP_BACK_MAX_M}, speedMps <= 0.15")
         pose = self._pose()
@@ -243,9 +257,9 @@ class StepBackCommandHandler:
         self.active = command_id
 
         def _run() -> None:
-            done, stopped_by, turned, turn_stopped_by = 0.0, None, 0.0, None
+            done, stopped_by, turned, turn_stopped_by, after = 0.0, None, 0.0, None, 0.0
             try:
-                self._propose(step_back_poses(pose, distance, turn=turn), command_id)
+                self._propose(step_back_poses(pose, distance, turn=turn, then_back=then_back), command_id)
                 deadline = self._monotonic() + self._grant_timeout
                 while not self._grant_ready(command_id):
                     if self._held():
@@ -269,6 +283,12 @@ class StepBackCommandHandler:
                     turn_stopped_by = self._spin(turn)
                     if turn_stopped_by is None:
                         turned = turn
+                # Then back on at the new heading: sideways out of the other robot's way. Refused: it stays turned.
+                while turn_stopped_by is None and abs(turned) > 1e-3 and after < then_back - 1e-3 and not self._held():
+                    piece = min(STEP_BACK_PIECE_M, then_back - after)
+                    if self._backup(piece, speed) is not None:
+                        break
+                    after += piece
             except Exception as exc:  # noqa: BLE001 - reported, never left running
                 stopped_by = f"INTERNAL_ERROR:{exc!r}"[:120]
             finally:
@@ -277,10 +297,12 @@ class StepBackCommandHandler:
             result = {"distanceM": round(done, 3), "requestedM": distance, "stoppedBy": stopped_by}
             if abs(turn) > 1e-3:
                 result.update({"turnedRad": round(turned, 3), "requestedTurnRad": turn, "turnStoppedBy": turn_stopped_by})
+            if then_back > 1e-3:
+                result.update({"thenBackM": round(after, 3), "requestedThenBackM": then_back})
             if done > 0.0:
                 self._log.info(
                     f"[StepBack] {command_id} backed {done:.2f}/{distance:.2f} m stoppedBy={stopped_by}"
-                    f" turned {turned:+.2f}/{turn:+.2f} rad turnStoppedBy={turn_stopped_by}"
+                    f" turned {turned:+.2f}/{turn:+.2f} rad turnStoppedBy={turn_stopped_by} then {after:.2f}/{then_back:.2f} m"
                 )
                 session.complete(OUTCOME_SUCCEEDED, result=result)
             else:

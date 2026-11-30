@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -293,6 +294,31 @@ class Api:
     def __init__(self, base: str = BASE) -> None:
         self.base = base
         self.token = ""
+        # One kept-alive connection per thread: a new socket per call (20 Hz watch, hours of scenarios) used up the
+        # ephemeral ports on Windows (WinError 10048, sim 2026-11-30).
+        self._local = threading.local()
+
+    def _send(self, method: str, path: str, data: Optional[bytes], headers: dict[str, str]) -> tuple[bytes, int]:
+        import http.client
+        from urllib.parse import urlsplit
+
+        for attempt in range(3):
+            conn = getattr(self._local, "conn", None)
+            if conn is None:
+                u = urlsplit(self.base)
+                conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=30)
+                self._local.conn = conn
+            try:
+                conn.request(method, path, body=data, headers=headers)
+                resp = conn.getresponse()
+                return resp.read(), resp.status
+            except (http.client.HTTPException, OSError):
+                conn.close()
+                self._local.conn = None
+                if attempt == 2:
+                    raise
+                time.sleep(0.5 * (attempt + 1))
+        raise AssertionError("unreachable")
 
     def login(self, username: str = "admin", password: str = "Admin@123") -> None:
         # Development seeder account of the *test* database (never a real credential).
@@ -301,16 +327,10 @@ class Api:
 
     def call(self, method: str, path: str, body: Any = None, *, auth: bool = True, ok=(200, 201, 202, 204)) -> Any:
         data = None if body is None else json.dumps(body).encode("utf-8")
-        req = urllib.request.Request(f"{self.base}{path}", data=data, method=method)
-        req.add_header("Content-Type", "application/json")
+        headers = {"Content-Type": "application/json"}
         if auth and self.token:
-            req.add_header("Authorization", f"Bearer {self.token}")
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                raw = resp.read()
-                status = resp.status
-        except urllib.error.HTTPError as exc:
-            raw, status = exc.read(), exc.code
+            headers["Authorization"] = f"Bearer {self.token}"
+        raw, status = self._send(method, path, data, headers)
         parsed = json.loads(raw) if raw else {}
         if status == 401 and auth and self.token and not getattr(self, "_relogging", False):
             # The access token outlives no long scenario (15 min): log in again once and repeat the call.

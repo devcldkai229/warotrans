@@ -253,3 +253,27 @@ def test_a_refused_turn_still_counts_as_a_step_back_and_no_spin_means_straight_o
     rec, router, calls, _ = _step_back_setup()
     router.handle_message(_body("sb-9", "STEP_BACK", {"distanceM": 0.10, "turnRad": 2.0}))
     assert rec.acks[-1]["accepted"] is False and rec.acks[-1]["reasonCode"] == "INVALID_PAYLOAD"
+
+def test_step_back_then_backs_on_at_the_turned_heading_sideways_out_of_the_way():
+    # Lab 2026-11-30: backing straight off and turning on the spot left the robot on the other robot's way; the host now
+    # asks it to back on after the turn (thenBackM), which shifts it sideways.
+    import math
+
+    rec, router, calls, _ = _step_back_setup()
+    router.handle_message(_body("sb-10", "STEP_BACK", {"distanceM": 0.20, "turnRad": 0.8, "thenBackM": 0.25}))
+    poses, _ = calls["proposed"][0]
+    ex, ey, eyaw = poses[-1]
+    assert abs(eyaw - 0.8) < 1e-9
+    assert abs(ex - (0.8 - 0.25 * math.cos(0.8))) < 1e-9 and abs(ey + 0.25 * math.sin(0.8)) < 1e-9
+    assert calls["pieces"] == [0.1, 0.1, 0.1, 0.1, 0.05] and calls["spins"] == [0.8]
+    assert rec.results[-1]["result"]["thenBackM"] == 0.25
+
+
+def test_back_on_after_the_turn_needs_the_turn_and_a_short_distance():
+    rec, router, calls, _ = _step_back_setup(refuse_spin=True)
+    router.handle_message(_body("sb-11", "STEP_BACK", {"distanceM": 0.10, "turnRad": 0.8, "thenBackM": 0.3}))
+    assert calls["pieces"] == [0.1] and rec.results[-1]["result"]["thenBackM"] == 0.0
+
+    rec, router, calls, _ = _step_back_setup()
+    router.handle_message(_body("sb-12", "STEP_BACK", {"distanceM": 0.10, "turnRad": 0.8, "thenBackM": 0.9}))
+    assert rec.acks[-1]["accepted"] is False and rec.acks[-1]["reasonCode"] == "INVALID_PAYLOAD"

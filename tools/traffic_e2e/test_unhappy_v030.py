@@ -126,8 +126,26 @@ def _settle(api, pair, name: str) -> None:
     for s in (r1, r2):
         if not getattr(s, "heartbeat_enabled", True):
             s.reconnect()
+    # Back on the network is not online yet: the Host marks it on its next heartbeat (sim 2026-11-30: C1 sent a STOP
+    # 0.1 s before that heartbeat, right after PR5 had cut R2 off, and got "robot offline").
+    for s in (r1, r2):
+        _wait(lambda s=s: _robot(api, s.robot_id).get("isOnline"), 60, f"{s.code} online")
         api.call("POST", f"{ROBOTS}/{s.robot_id}/commands/resume", {}, ok=(200, 202, 409))
+    _cancel_leftovers(api, name)
     flows._free_both_or_explain(api, r1, r2, name)
+
+
+def _cancel_leftovers(api, name: str) -> None:
+    """A case that failed leaves its request open and its robot busy; every later case then timed out waiting for both
+    robots free (sim 2026-11-30: 1 failure became 17). Cancel what is left, so each case stands on its own."""
+    rows = base.psql("select distinct context_values->>'transportRequestId' from execution.jobs "
+                     "where status not in ('COMPLETED','CANCELLED','FAILED') and context_values ? 'transportRequestId'")
+    for (tr,) in rows:
+        if tr:
+            print(f"  [{name}] leftover request {tr[:8]} from an earlier case: cancelled")
+            api.call("POST", f"{TR}/{tr}/cancel", {"reason": f"e2e {name}: leftover", "reasonCode": "WRONG_REQUEST"},
+                     ok=(200, 202, 400, 409))
+    # (A leftover with cargo goes to a payload recovery and still blocks: that case then fails and says why.)
 
 
 def _request(api, pair, moves, enqueue: bool = True, check_quality: bool = False):
