@@ -106,6 +106,7 @@ def _broken_robot_flow(api, job: str, rec: dict, sim, note: str) -> dict:
                    {**_ref(rec), "scans": scans, "holder": "STAFF", "note": "e2e: unloaded by hand"})["recovery"]
     assert all(c["holderType"] == "STAFF" for c in rec["containers"]), rec["containers"]
     sources = api.call("GET", f"{JOBS}/{job}/recovery/endpoint-candidates?for=SOURCE")["items"]
+    print("  carry candidates: " + ", ".join(f"{p['code']}({p['unsuitable'] or 'ok'})" for p in sources))
     park = next(p for p in sources if p["unsuitable"] in (None, "failed_robot_there", "no_path"))
     pose = base.endpoints()[park["code"]]
     sim.x, sim.y, sim.yaw = pose[1], pose[2], pose[3]  # carried there by hand
