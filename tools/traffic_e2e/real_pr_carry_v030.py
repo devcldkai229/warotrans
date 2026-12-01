@@ -8,7 +8,7 @@ at a rescue point and delivers them on the SAME Job (no new request).
 
 Each person step is a GATE (see real_pr_common.gate): done on the web, or <GO_DIR>/pr_go_<GATE> = done through the API.
 
-    WARO_REAL_MAP=MAP-ONE-V030 python tools/traffic_e2e/real_pr_carry_v030.py [CARRY_TO=EP-PARKING-B]
+    WARO_REAL_MAP=MAP-ONE-V030 python tools/traffic_e2e/real_pr_carry_v030.py [CARRY_TO=EP-PARKING-B] [KIND=REL|IN|OUT]
 """
 
 from __future__ import annotations
@@ -26,16 +26,35 @@ from real_two_robot_run import TERMINAL, World, _pick, create_tr, dispatch, robo
 from real_v027_run import shelves  # noqa: E402
 
 
-def main(carry_to: str) -> int:
+def _moves(w: World, kind: str, used: set) -> tuple[str, list[dict]]:
+    """7 boxes (trips 3 + 3 + 1) for REL (shelf to shelf), IN (INBOUND, receipt voucher) or OUT (OUTBOUND, issue voucher).
+    IN / OUT vouchers free boxes held by older open vouchers first (real_v030_lab)."""
+    from real_v030_lab import new_containers, release_vouchers, stored, voucher_freeing  # noqa: PLC0415
+    S = shelves(w)
+    if kind == "IN":
+        dst = ["B-1"] * 3 + ["B-2"] * 3 + ["A-2"]
+        new = new_containers(w, len(dst), "PR-CARRY-IN")
+        voucher_freeing(w, "INBOUND", new, "lab V030 PR-CARRY-IN")
+        return "INBOUND", [{"container": c, "src": "EP-INBOUND", "dst": f"EP-SHELF-{d}", "dstLoc": S[d]} for c, d in zip(new, dst)]
+    if kind == "OUT":
+        src = ["B-1"] * 3 + ["B-2"] * 3 + ["A-2"]
+        boxes = [(stored(w, f"EP-SHELF-{s}", 1, used)[0], s) for s in src]
+        voucher_freeing(w, "OUTBOUND", [c for c, _ in boxes], "lab V030 PR-CARRY-OUT")
+        return "OUTBOUND_RETRIEVAL", [{"container": c, "src": f"EP-SHELF-{s}", "srcLoc": S[s], "dst": "EP-OUTBOUND"} for c, s in boxes]
+    pairs = [("A-1", "B-1")] * 3 + [("A-2", "B-2")] * 3 + [("A-2", "B-1")]
+    moves = [{"container": stored(w, f"EP-SHELF-{s}", 1, used)[0], "src": f"EP-SHELF-{s}", "srcLoc": S[s], "dst": f"EP-SHELF-{d}", "dstLoc": S[d]}
+             for s, d in pairs]
+    release_vouchers(w, [m["container"] for m in moves], "lab V030 PR-CARRY-REL")
+    return "INTERNAL_RELOCATION", moves
+
+
+def main(carry_to: str, kind: str = "REL") -> int:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     w = World()
-    S = shelves(w)
     used: set = set()
-    pairs = [("A-1", "B-1")] * 3 + [("A-2", "B-2")] * 3 + [("A-2", "B-1")]
-    moves = [{"container": _pick(w, S[s], 1, used)[0], "src": f"EP-SHELF-{s}", "srcLoc": S[s], "dst": f"EP-SHELF-{d}", "dstLoc": S[d]}
-             for s, d in pairs]
+    workflow, moves = _moves(w, kind, used)
     before = int(sql("select count(*) from transportation.transport_requests")[0][0])
-    tr, jobs = create_tr(w, "INTERNAL_RELOCATION", moves, "lab V030 payload recovery PR-CARRY (robot cannot drive)")
+    tr, jobs = create_tr(w, workflow, moves, f"lab V030 payload recovery PR-CARRY-{kind} (robot cannot drive)")
     info = {j: job_get(w, j) for j in jobs}
     has = lambda c: next(j for j, v in info.items() if any(x["containerId"] == c for x in v["containers"]))  # noqa: E731
     j2, j1 = has(moves[0]["container"]), has(moves[3]["container"])
@@ -176,4 +195,5 @@ def main(carry_to: str) -> int:
 
 if __name__ == "__main__":
     arg = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("CARRY_TO=")), "EP-PARKING-B")
-    sys.exit(main(arg))
+    kind = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("KIND=")), "REL").upper()
+    sys.exit(main(arg, kind))

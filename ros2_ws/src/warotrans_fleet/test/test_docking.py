@@ -274,6 +274,27 @@ def test_the_goals_position_tolerance_decides_when_the_robot_is_on_the_endpoint(
     assert follow.goals == [] and len(inner.goals) == 1 and sink.results[0].status == STATUS_SUCCEEDED
 
 
+def test_a_robot_already_within_the_goal_tolerance_drives_nothing(geometry):
+    """Lab 2026-12-01: a retreat goal with 0.30 m tolerance, robot 7 cm from it: no travel to a turning point 0.25 m
+    out (it lay in a lane another robot needed), only the align (here already on the heading: done at once)."""
+    where = Where((0.37, 1.0, 0.0))
+    nav, inner, follow, _ = _nav(geometry, where)
+    sink = Sink()
+    nav.send_goal(NavGoal("c6d", "map", 0.30, 1.0, 0.0, position_tolerance=0.30), GoalTicket(), sink.callbacks())
+    assert inner.goals == [] and follow.goals == []
+    assert sink.responses == [(True, None)] and sink.results[0].status == STATUS_SUCCEEDED
+
+
+def test_a_robot_within_tolerance_but_turned_away_only_turns_in_place(geometry):
+    where = Where((0.37, 1.0, 0.73))  # 42 deg off, as RBT-001 at QUEUE-A
+    nav, inner, follow, _ = _nav(geometry, where)
+    sink = Sink()
+    nav.send_goal(NavGoal("c6e", "map", 0.30, 1.0, 0.0, position_tolerance=0.30), GoalTicket(), sink.callbacks())
+    assert inner.goals == [] and len(follow.goals) == 1  # the 2 cm turn-in-place path, from where it stands
+    poses = follow.goals[0][0]
+    assert abs(poses[0][0] - 0.37) < 1e-9 and abs(poses[0][2]) < 1e-9
+
+
 def test_without_a_position_tolerance_the_configured_arrive_distance_applies(geometry):
     where = Where((2.5, 1.0, math.pi))
     nav, inner, follow, _ = _nav(geometry, where)

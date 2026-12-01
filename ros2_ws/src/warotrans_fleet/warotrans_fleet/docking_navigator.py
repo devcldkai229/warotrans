@@ -44,6 +44,8 @@ CONTROLLER_DOCK = "FollowPathDock"
 # heading. At 10 Hz the cruise rotate speed (0.5 rad/s) moves ~2.9 deg per cycle, wider than a +-1 deg window.
 CONTROLLER_ALIGN = "FollowPathAlign"
 GOAL_CHECKER_ALIGN = "align_goal_checker"
+# Already within the goal tolerance and turned at most this far from its heading: no docking stages, only the align.
+ON_ENDPOINT_MAX_TURN_RAD = math.pi / 3
 
 
 class FollowPathPort(Protocol):
@@ -139,6 +141,21 @@ class DockingNavigator:
         if self._geometry is None or not getattr(goal, "heading_required", True):
             # No heading to arrive on (shelf, INBOUND, OUTBOUND): a plain Nav2 goal, no run in / align.
             self._inner.send_goal(goal, ticket, callbacks)
+            return
+        here = self._current_pose()
+        tolerance = goal.position_tolerance if goal.position_tolerance is not None and goal.position_tolerance > 0 else self._arrive_xy
+        # Only a modest turn is done in place: turned right round in a bay it still drives out, turns and runs in.
+        turn = abs(math.atan2(math.sin(here[2] - goal.yaw), math.cos(here[2] - goal.yaw))) if here is not None else math.pi
+        if here is not None and math.hypot(goal.x - here[0], goal.y - here[1]) <= tolerance and turn <= ON_ENDPOINT_MAX_TURN_RAD:
+            # Already on the endpoint (within its tolerance): nothing to drive, only the turn onto its heading (skipped
+            # when already within it). Lab 2026-12-01: a retreat to EP-QUEUE-A, robot 7 cm from it with 0.30 m tolerance,
+            # planned "travel 0.25 m out, run in": the turning point lay in LANE-DOWN, the lane the other robot needed to
+            # leave ROOM-B; traffic held it there 161 s (20 replans) and both robots waited for good.
+            run = _Run(goal=goal, callbacks=callbacks, stages=[_Stage("align", goal=goal)])
+            ticket.handle = run
+            self._log(f"[Docking] commandId={goal.command_id} already on the endpoint "
+                      f"({math.hypot(goal.x - here[0], goal.y - here[1]):.3f} m <= {tolerance:.2f}): align only")
+            self._start_stage(run)
             return
         plan = self._plan(goal)
         # A plain goal runs as a one-stage run too, so a failure next to the endpoint can still re-dock.
