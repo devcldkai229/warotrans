@@ -126,6 +126,8 @@ def robot(api, warehouse_id: str, name: str, at: tuple[str, float, float, float]
     wait_for(lambda: api.call("GET", f"/api/fleet/robots/{rid}").get("localizationStatus") == "LOCALIZED", 20,
              what=f"{code} localized")
     api.call("POST", f"/api/fleet/robots/{rid}/put-in-service", {})
+    # The Host gives work only to a robot whose pose it confirmed after a start (AUTO_LOCALIZE, dispatch 2026-11-30).
+    wait_for(lambda: pose_confirmed(api, rid), 60, what=f"{code} pose confirmed")
     sim.robot_id = rid  # type: ignore[attr-defined]
     sim.name = name  # type: ignore[attr-defined]
     return sim
@@ -396,9 +398,19 @@ class Watch:
         return "\n".join(lines)
 
 
+def pose_confirmed(api, rid: str) -> bool:
+    """The Host's pose check of the robot (VERIFIED, or NOT_REQUIRED outside semantic traffic); older Hosts have none."""
+    try:
+        check = api.call("GET", f"/api/fleet/robots/{rid}/localization-check", ok=(200, 404))
+    except AssertionError:
+        return True
+    return not isinstance(check, dict) or check.get("check", "NOT_REQUIRED") in ("VERIFIED", "NOT_REQUIRED")         or "check" not in check
+
+
 def free_both(api, r1: SimRobot, r2: SimRobot) -> None:
     wait_for(lambda: robot_free(r1.robot_id) and robot_free(r2.robot_id)  # type: ignore[attr-defined]
-             and all(api.call("GET", f"/api/fleet/robots/{r.robot_id}")["status"] == "AVAILABLE" for r in (r1, r2)),  # type: ignore[attr-defined]
+             and all(api.call("GET", f"/api/fleet/robots/{r.robot_id}")["status"] == "AVAILABLE" for r in (r1, r2))  # type: ignore[attr-defined]
+             and all(pose_confirmed(api, r.robot_id) for r in (r1, r2)),  # type: ignore[attr-defined]
              300, what="both robots free")
 
 

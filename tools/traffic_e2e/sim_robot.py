@@ -207,6 +207,36 @@ class StraightLineNav:
         cb.on_feedback(NavFeedback(distance_remaining=remaining, number_of_recoveries=0))
 
 
+class _SimAutoLocalizeHandler:
+    """AUTO_LOCALIZE of the sim robot: the gateway's contract (busy -> rejected, else ACK then RESULT), a sure match."""
+
+    from warotrans_fleet.auto_localize import AUTO_LOCALIZE as command_type  # noqa: E402
+
+    def __init__(self, robot: "SimRobot") -> None:
+        self._robot = robot
+
+    def handle(self, command, session):
+        from warotrans_fleet.auto_localize import METHOD_CANDIDATE
+        from warotrans_fleet.command_contract import OUTCOME_FAILED, OUTCOME_SUCCEEDED, REASON_BUSY, CommandRejected
+        from warotrans_fleet.command_router import AckDecision
+
+        r = self._robot
+        if r.stack.move.active_command_id is not None or r.step_back.active:
+            raise CommandRejected(REASON_BUSY, "a MOVE is running; stop or cancel it before localizing")
+
+        def _work() -> None:
+            time.sleep(0.3)
+            r.auto_localizes += 1
+            if not r.localized:
+                session.complete(OUTCOME_FAILED, error_code="LOCALIZATION_NO_MATCH", result={"method": "NONE"})
+                return
+            session.complete(OUTCOME_SUCCEEDED, error_code=None, result={
+                "method": METHOD_CANDIDATE, "reason": "sim", "score": 1.0,
+                "x": round(r.x, 3), "y": round(r.y, 3), "yaw": round(r.yaw, 4)})
+
+        return AckDecision.accept(after_ack=lambda: threading.Thread(target=_work, name="sim-auto-localize", daemon=True).start())
+
+
 class SimRobot:
     #: Every sim robot of this process (the fleet layer of each robot sees the others).
     REGISTRY: list["SimRobot"] = []
@@ -335,6 +365,11 @@ class SimRobot:
             spin=self._sim_spin,
         )
         self.stack.router.register(self.step_back)
+        # AUTO_LOCALIZE as the gateway registers it (auto_localize.py): the Host asks for it after a Host or robot start
+        # before it gives the robot work (dispatch 2026-11-30, LocalizationVerification). The sim knows where it stands, so
+        # its scan always matches: same ACK / RESULT contract, the true pose as the match.
+        self.auto_localizes = 0
+        self.stack.router.register(_SimAutoLocalizeHandler(self))
         self._threads: list[threading.Thread] = []
 
     # ------------------------------------------------------------------ lifecycle
