@@ -47,3 +47,9 @@ demo/**/.pytest_cache/
 
 # Local robot SSH helpers hold plaintext credentials — never commit
 ros2_ws/scripts/_agent_pi_*ssh.py
+
+# Release branch (v1, 2026-12-04): documentation stays out of the release
+/docs/
+
+# Firmware build output (PlatformIO / IDF), never pushed
+firmware/*/build/

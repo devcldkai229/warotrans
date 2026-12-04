@@ -103,6 +103,20 @@ class AutoLocalizeRos:
             self._field_key = key
         return self._field
 
+    def latest_points(self, max_age_sec: float = 1.0, max_beams: int = 180) -> Optional[list[tuple[float, float]]]:
+        """The latest scan (no wait) in the base frame, or None when there is none this fresh (scan-fit check)."""
+        with self._lock:
+            scan, at = self._scan, self._scan_at
+        if scan is None or time.monotonic() - at > max_age_sec:
+            return None
+        mount = self._laser_mount(scan.header.frame_id)
+        if mount is None:
+            return None
+        return scan_points(
+            scan.ranges, scan.angle_min, scan.angle_increment, scan.range_min, scan.range_max, mount,
+            max_beams=max_beams,
+        )
+
     def get_points(self, timeout_sec: float) -> Optional[list[tuple[float, float]]]:
         """A scan taken after this call (the robot may have just stopped), in the base frame."""
         asked = time.monotonic()

@@ -322,6 +322,7 @@ class Api:
 
     def login(self, username: str = "admin", password: str = "Admin@123") -> None:
         # Development seeder account of the *test* database (never a real credential).
+        self._creds = (username, password)
         body = self.call("POST", "/api/identity/login", {"username": username, "password": password}, auth=False)
         self.token = body.get("accessToken") or body.get("data", {}).get("accessToken")
 
@@ -336,7 +337,7 @@ class Api:
             # The access token outlives no long scenario (15 min): log in again once and repeat the call.
             self._relogging = True
             try:
-                self.login()
+                self.login(*getattr(self, "_creds", ("admin", "Admin@123")))
             finally:
                 self._relogging = False
             return self.call(method, path, body, auth=auth, ok=ok)
@@ -346,6 +347,23 @@ class Api:
 
     def snapshot(self) -> dict[str, Any]:
         return self.call("GET", "/api/fleet/traffic/snapshot")
+
+
+# Development seeder accounts of the *test* database, one per role (2026-12-03: a role is all an account has).
+SEEDED = {"admin": ("admin", "Admin@123"), "staff": ("staff", "Staff@123"), "technician": ("technician", "Technician@123")}
+
+
+def role_api(admin: "Api", role: str, robot_ids: Optional[list[str]] = None) -> "Api":
+    """A session of the seeded account of that role; a technician is first assigned the robots it has to work on."""
+    username, password = SEEDED[role]
+    if role == "technician" and robot_ids:
+        accounts = admin.call("GET", "/api/identity/accounts")
+        items = accounts.get("items", accounts) if isinstance(accounts, dict) else accounts
+        tech = next(a for a in items if a["username"] == username)
+        admin.call("PUT", f"/api/identity/accounts/{tech['id']}/robot-scope", {"robotIds": robot_ids})
+    session = Api(admin.base)
+    session.login(username, password)
+    return session
 
 
 def wait_for(predicate, timeout: float, interval: float = 0.2, what: str = "condition"):

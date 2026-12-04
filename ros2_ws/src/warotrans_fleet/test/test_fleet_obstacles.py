@@ -77,3 +77,5 @@ def test_robot_ahead_only_counts_close_robots_in_front():
     assert not robot_ahead([_other(0.9, 0.0)], me)  # too far
     assert not robot_ahead([_other(0.6, 0.0)], None)  # no own pose
     assert robot_ahead([_other(0.0, -0.6)], (0.0, 0.0, -1.5708))  # facing -y
+    assert robot_ahead([_other(-0.3, 0.4)], me)  # 0.5 m away diagonally behind: close enough to stop this one
+    assert robot_ahead([_other(0.0, 0.5)], me)  # 0.5 m beside

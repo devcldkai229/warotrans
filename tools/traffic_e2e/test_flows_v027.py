@@ -38,7 +38,17 @@ def _request(api, warehouse_id: str, moves: list[tuple[str, str]], enqueue: bool
     eps = base.endpoints()
     cat = api.call("POST", "/api/warehouse/product-categories", {"code": f"E2E-{base.RUN}-{uuid.uuid4().hex[:4]}", "name": "E2E"})["id"]
     prod = api.call("POST", "/api/warehouse/products", {"categoryId": cat, "sku": f"E2E-{uuid.uuid4().hex[:8]}", "name": "E2E box"})["id"]
-    containers = [api.call("POST", "/api/warehouse/containers", {"productId": prod})["id"] for _ in moves]
+    # How many goods each box holds is required for a voucher: the batch shape says it (1 per box).
+    made = api.call("POST", "/api/warehouse/containers", {
+        "warehouseId": warehouse_id, "requestId": str(uuid.uuid4()), "containerCount": len(moves),
+        "groups": [{"groupKey": "e2e", "productId": prod, "containerCount": len(moves), "quantityPerContainer": 1}]})
+    containers = [c["id"] for c in (made.get("containers") or made.get("items") or [])]
+    assert len(containers) == len(moves), made
+    # New boxes from the Inbound gate onto a shelf need a CONFIRMED inbound voucher (phiếu nhập, since 2026-12).
+    admitted = [c for c, (s, d) in zip(containers, moves) if s == "EP-INBOUND" and d != "EP-OUTBOUND"]
+    if admitted:
+        api.call("POST", "/api/warehouse/stock-vouchers", {"warehouseId": warehouse_id, "type": "INBOUND",
+                                                           "note": f"E2E {base.RUN}", "containerIds": admitted, "confirm": True})
     if all(s == "EP-INBOUND" for s, _ in moves):
         code = base.WORKFLOW
     elif all(d == "EP-OUTBOUND" for _, d in moves):
@@ -172,6 +182,7 @@ def host():
         "FleetIdle__GoalCorridors": "EP-INBOUND=1.00,2.05,2.45,2.90;EP-OUTBOUND=3.70,1.82,4.50,2.90;"
                                     "EP-QUALITY-INSPECTION=3.75,0.72,4.50,1.76",
         "JobPlanning__MaxContainersPerJob": "3",  # as in the lab: M1 = two Jobs of three boxes
+        "Lab__Enabled": "true",  # Fault Injection Lab: PR-01 breaks a robot down as on the real robots (lab_controller.py)
         **ZONES_ENV,
     })
     h.start()

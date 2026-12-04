@@ -96,6 +96,10 @@ def fleet_points(robots: Iterable[OtherRobot], margin: float = DEFAULT_MARGIN_M,
 #: our heading (lab 2026-11-25: waiting for the other robot was reported as NAVIGATION_BLOCKED).
 AHEAD_RADIUS_M = 0.8
 AHEAD_HALF_ANGLE_DEG = 70.0
+#: Closer than this (centres) the other robot counts in any direction: the collision monitor stops this one for it
+#: whichever side it stands on (lab V032 2026-12-02 H7: two robots met diagonally in the east yard, the one waiting was
+#: reported NAVIGATION_BLOCKED and its Job paused).
+NEAR_RADIUS_M = 0.55
 
 
 def robot_ahead(robots: Iterable[OtherRobot], pose: Optional[tuple[float, float, float]],
@@ -110,7 +114,7 @@ def robot_ahead(robots: Iterable[OtherRobot], pose: Optional[tuple[float, float,
         d = math.hypot(dx, dy)
         if d > radius:
             continue
-        if d < 1e-6:
+        if d < max(1e-6, NEAR_RADIUS_M):
             return True
         bearing = math.atan2(dy, dx) - yaw
         if abs(math.atan2(math.sin(bearing), math.cos(bearing))) <= limit:

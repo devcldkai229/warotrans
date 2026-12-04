@@ -119,9 +119,22 @@ class Run:
 
     def tick(self) -> dict[str, dict]:
         free = [j for j in self.jobs if j not in self.hold]
-        self.states = confirm_waiting(self.w, free, self.log)
-        for j in self.hold:
-            self.states[j] = job_get(self.w, j)
+        if os.environ.get("WARO_MANUAL_CONFIRM") == "1":
+            # A person confirms on the web / phone: only read, and say once what waits for them.
+            self.states = {j: job_get(self.w, j) for j in self.jobs}
+            waiting = getattr(self, "_waiting", set())
+            for v in self.states.values():
+                for t in v["tasks"]:
+                    for st in t["steps"]:
+                        if st["status"] == "WAITING" and st.get("stepType") == "HUMAN_INTERACTION" and st["id"] not in waiting:
+                            waiting.add(st["id"])
+                            print(f"  >> WAITING FOR A PERSON: {v['jobNo']} {st['name']} "
+                                  f"(robot {robot_code(self.w, v.get('assignedRobotId'))})", flush=True)
+            self._waiting = waiting
+        else:
+            self.states = confirm_waiting(self.w, free, self.log)
+            for j in self.hold:
+                self.states[j] = job_get(self.w, j)
         for k, v in self.states.items():
             line = f"{v['status']} robot={robot_code(self.w, v.get('assignedRobotId'))} {v['completedSteps']}/{v['totalSteps']}"
             if self.seen.get(k) != line:
@@ -344,6 +357,8 @@ def _advance(w: World, j: dict, trigger) -> bool:
     """Confirm RBT-002's person steps by hand (it is held from auto-confirm) unless the trigger wants that stop."""
     if j["status"] != "RUNNING" or trigger(w, j):
         return False
+    if os.environ.get("WARO_MANUAL_CONFIRM") == "1":
+        return False  # a person confirms on the web / phone
     s = waiting_step(j)
     if s:
         container = (s.get("resolvedInputs") or {}).get("containerId") or s["task"].get("containerId")

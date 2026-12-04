@@ -11,7 +11,7 @@ import math
 import threading
 import time
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from warotrans_fleet import navigation_state as nav_state
 from warotrans_fleet.command_contract import (
@@ -99,9 +99,20 @@ _CANCEL_BY_TIMEOUT = "TIMEOUT"
 _CANCEL_BY_CORRIDOR = "CORRIDOR"
 _CANCEL_BY_GRANT_LOSS = "GRANT_LOSS"
 _CANCEL_BY_OBSTACLE = "OBSTACLE"
+# Fault Injection Lab PR-01: the drive "broke"; the goal is cancelled and the MOVE ends FAILED with that error code.
+_CANCEL_BY_DRIVE_FAULT = "DRIVE_FAULT"
+# A robot that stopped for good this little beyond the goal's position tolerance has arrived (not blocked).
+_STALLED_ON_GOAL_SLACK_M = 0.03
 # Held (traffic gate shut / another robot close ahead) for hold_replan_sec: the goal is canceled and sent again, so
 # Nav2 plans anew on the current costmaps (the fleet layer draws the other robot) and the new path goes to the Host.
 _CANCEL_BY_REPLAN = "REPLAN"
+# Heading-free goal (shelf, INBOUND, OUTBOUND): its yaw starts as the straight-line direction from the robot; a Nav2
+# path that comes in from another side by more than this would end in a turn on the spot (on_nav2_plan).
+_ARRIVAL_HEADING_MIN_TURN_RAD = 0.6
+# The arrival heading is the direction of the path's last this-many metres.
+_ARRIVAL_HEADING_SPAN_M = 0.25
+# Re-aimed only while at least this much path is left (a goal sent again right at the end only restarts the stop).
+_ARRIVAL_HEADING_MIN_LEFT_M = 0.5
 
 
 @dataclass
@@ -115,6 +126,7 @@ class _ActiveMove:
     goal_sent_at: Optional[float] = None
     deadline: Optional[float] = None
     cancel_reason: Optional[str] = None
+    fault_error: Optional[tuple[str, str]] = None  # Lab PR-01: (error code, message) the MOVE ends with
     cancel_sent_at: Optional[float] = None
     cancel_sessions: list[CommandSession] = field(default_factory=list)
     started: bool = False
@@ -148,6 +160,8 @@ class _ActiveMove:
     refine_count: int = 0
     refreshes_left: int = 0
     next_refresh_at: Optional[float] = None
+    # Heading-free goal: its yaw was re-aimed once at the heading the Nav2 path arrives with (on_nav2_plan).
+    arrival_heading_set: bool = False
 
     @property
     def command_id(self) -> str:
@@ -493,6 +507,17 @@ class MoveCommandHandler:
         self._request_cancel(move, _CANCEL_BY_BACKEND, None)
         return move.command_id
 
+    def drive_fault(self, error_code: str, message: str) -> Optional[str]:
+        """Fault Injection Lab PR-01: the running MOVE ends FAILED with error_code (its Nav2 goal is cancelled first,
+        the robot stands). Returns its command id, or None if idle."""
+        with self._lock:
+            move = self._active
+            if move is None:
+                return None
+            move.fault_error = (error_code, message)
+        self._request_cancel(move, _CANCEL_BY_DRIVE_FAULT, None)
+        return move.command_id
+
     # ------------------------------------------------------------------ CANCEL (từ CancelCommandHandler)
 
     def request_cancel(
@@ -610,6 +635,33 @@ class MoveCommandHandler:
         if target.heading_required is not None:
             return bool(target.heading_required)
         return not self._ignore_goal_yaw
+
+    def on_nav2_plan(self, poses: Sequence[tuple[float, float, float]]) -> None:
+        """Nav2 path (chassis-centre poses) of the goal being driven. A heading-free goal took the straight-line
+        direction from the robot as its yaw; when the path comes in from another side the robot turned up to half a
+        turn on the goal and slid off it (lab V032 2026-12-02 H2: RBT-001 came into EP-SHELF-B-2 from the north with
+        the goal yaw pointing north, turned 180 deg there, ended 9 cm off a 5 cm tolerance and reported
+        NAVIGATION_BLOCKED). The goal is sent again, once, with the heading the path arrives with."""
+        with self._lock:
+            move = self._active
+            if (move is None or move.arrival_heading_set or move.phase != _ACTIVE or move.cancel_reason is not None
+                    or self._heading_required(move.target) or move.last_stage not in (None, 0) or len(poses) < 2):
+                return
+            heading = _arrival_heading(poses)
+            left = _path_length(poses)
+            if heading is None or left < _ARRIVAL_HEADING_MIN_LEFT_M:
+                return
+            t = move.target
+            turn = abs(math.atan2(math.sin(heading - t.yaw), math.cos(heading - t.yaw)))
+            if turn < _ARRIVAL_HEADING_MIN_TURN_RAD:
+                return
+            move.arrival_heading_set = True
+            move.target = replace(t, yaw=heading)
+            self._log.info(
+                f"[GoalYawFollowsPlan] commandId={move.command_id} the path arrives at {heading:.3f} rad, the goal yaw "
+                f"was {t.yaw:.3f} ({turn:.2f} rad turn on the goal); sending the goal again ({left:.2f} m left)"
+            )
+            self._request_cancel(move, _CANCEL_BY_REPLAN, None)
 
     def _travel_heading_target(self, command_id: str, target: NavigateTarget) -> NavigateTarget:
         """The endpoint's heading is ignored: the goal yaw becomes the direction from the robot to the goal (or the
@@ -771,6 +823,10 @@ class MoveCommandHandler:
                 )
             elif status == STATUS_CANCELED and move.cancel_reason == _CANCEL_BY_OBSTACLE:
                 self._finish_blocked(move, result, nav2_detail)
+            elif move.cancel_reason == _CANCEL_BY_DRIVE_FAULT and status in (STATUS_CANCELED, STATUS_ABORTED):
+                code, message = move.fault_error or ("ROBOT_DRIVE_FAULT", "drive fault")
+                self._log.warning(f"[DriveFault] commandId={move.command_id} {code}: {message}")
+                self._finish(move, OUTCOME_FAILED, code, message, status, "FAILED", result)
             elif status == STATUS_CANCELED:
                 by = "backend CANCEL" if move.cancel_reason == _CANCEL_BY_BACKEND else "outside fleet (RViz/preempt)"
                 self._log.info(f"[NavigationCanceled] commandId={move.command_id} by {by}")
@@ -1007,7 +1063,26 @@ class MoveCommandHandler:
             return
         self._finish_blocked(move, result, nav2_detail)
 
+    def _stalled_on_the_goal(self, move: _ActiveMove) -> Optional[dict]:
+        """Stopped for good just outside the goal tolerance: the arrival error, else None (see _finish_blocked)."""
+        fields = self._arrival_error_fields(move)
+        if not fields or fields["arrivalErrorXyM"] > self._arrival_xy_limit(move) + _STALLED_ON_GOAL_SLACK_M:
+            return None
+        if self._heading_required(move.target) and fields["arrivalErrorYawRad"] > self._arrival_refine_yaw_rad + 0.10:
+            return None
+        return fields
+
     def _finish_blocked(self, move: _ActiveMove, result: NavResult, nav2_detail: str) -> None:
+        stalled = self._stalled_on_the_goal(move)
+        if stalled is not None:
+            # Lab V030 2026-12-01 H3: RPP crept to 0.09 m of EP-OUTBOUND (tolerance 0.08) and stopped; 8 s later the
+            # dropoff failed as NAVIGATION_BLOCKED and the Job paused, with the robot on its stop.
+            self._log.warning(
+                f"[ArrivedNearTolerance] commandId={move.command_id} stopped {stalled['arrivalErrorXyM']:.3f} m from the "
+                f"goal (limit {self._arrival_xy_limit(move):.3f} + {_STALLED_ON_GOAL_SLACK_M:.2f} m): arrived"
+            )
+            self._finish(move, OUTCOME_SUCCEEDED, None, None, STATUS_SUCCEEDED, "SUCCEEDED", result)
+            return
         self._log.warning(
             f"[NavigationBlockedByObstacle] commandId={move.command_id} reporting NAVIGATION_BLOCKED after "
             f"{self._obstacle_wait_sec:.0f}s without progress {nav2_detail}"
@@ -1214,3 +1289,22 @@ class CancelCommandHandler:
 
 def _fmt(value: Optional[float]) -> str:
     return "n/a" if value is None else f"{value:.2f}"
+
+
+def _path_length(poses: Sequence[tuple[float, float, float]]) -> float:
+    return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(poses, poses[1:]))
+
+
+def _arrival_heading(poses: Sequence[tuple[float, float, float]]) -> Optional[float]:
+    """Direction of travel over the path's last _ARRIVAL_HEADING_SPAN_M (None for a path that does not move)."""
+    end = poses[-1]
+    acc = 0.0
+    start = poses[0]
+    for a, b in zip(reversed(poses[:-1]), reversed(poses[1:])):
+        acc += math.hypot(b[0] - a[0], b[1] - a[1])
+        start = a
+        if acc >= _ARRIVAL_HEADING_SPAN_M:
+            break
+    if math.hypot(end[0] - start[0], end[1] - start[1]) < 0.05:
+        return None
+    return math.atan2(end[1] - start[1], end[0] - start[0])

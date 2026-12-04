@@ -41,7 +41,8 @@ def _moves(w: World, kind: str, used: set) -> tuple[str, list[dict]]:
         boxes = [(stored(w, f"EP-SHELF-{s}", 1, used)[0], s) for s in src]
         voucher_freeing(w, "OUTBOUND", [c for c, _ in boxes], "lab V030 PR-CARRY-OUT")
         return "OUTBOUND_RETRIEVAL", [{"container": c, "src": f"EP-SHELF-{s}", "srcLoc": S[s], "dst": "EP-OUTBOUND"} for c, s in boxes]
-    pairs = [("A-1", "B-1")] * 3 + [("A-2", "B-2")] * 3 + [("A-2", "B-1")]
+    # Sources by stock (lab V032 2026-12-02: A-1 had 1 box left; B-1 13, A-2 8): the two robots cross between the rooms.
+    pairs = [("B-1", "A-1")] * 3 + [("A-2", "B-2")] * 3 + [("B-1", "A-2")]
     moves = [{"container": stored(w, f"EP-SHELF-{s}", 1, used)[0], "src": f"EP-SHELF-{s}", "srcLoc": S[s], "dst": f"EP-SHELF-{d}", "dstLoc": S[d]}
              for s, d in pairs]
     release_vouchers(w, [m["container"] for m in moves], "lab V030 PR-CARRY-REL")

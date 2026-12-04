@@ -166,6 +166,20 @@ class RobotGatewayNode(Node):
         self.declare_parameter("auto_localize_cmd_vel_topic", "")
         self.declare_parameter("auto_localize_spin_speed", 0.35)
         self.declare_parameter("auto_localize_converge_timeout_sec", 10.0)
+        # Scan-fit check (scan_fit_check.py): the scan laid on the map at the AMCL pose must end on walls, else the robot is
+        # reported UNKNOWN after scan_fit_bad_checks checks (1 Hz) in a row. Needs auto_localize_enabled (map + scan).
+        self.declare_parameter("scan_fit_check_enabled", True)
+        self.declare_parameter("scan_fit_min_ratio", 0.35)
+        self.declare_parameter("scan_fit_bad_checks", 5)
+        # Self-heal (localization_heal.py): an untrusted AMCL pose (covariance high or scan-fit lost) of a robot standing
+        # still is matched against the map around that pose; only a confident match within 0.30 m re-seeds AMCL.
+        # Never before an operator pose. Lab V030 2026-12-01: AMCL at QI drifted to yaw std 0.64 and never recovered.
+        # Costmap filter guard (costmap_filter_guard.py): keep-out / speed filter servers left unconfigured or inactive by
+        # a hung lifecycle manager are brought up (lab V032 2026-12-02: RBT-002 planned through the keep-out strip).
+        self.declare_parameter("costmap_filter_guard_enabled", True)
+        self.declare_parameter("localization_heal_enabled", True)
+        self.declare_parameter("localization_heal_still_sec", 3.0)
+        self.declare_parameter("localization_heal_cooldown_sec", 15.0)
         # Map building from the web (mapping_session.py): START_MAPPING / STOP_MAPPING. While a session runs, manual
         # drive is allowed even with teleop_enabled false (forced Drive Assist), and the authority gate is held open
         # for it (a STOP still wins). slam_toolbox publishes on mapping_map_topic, never on the operational /map.
@@ -539,7 +553,8 @@ class RobotGatewayNode(Node):
             from warotrans_fleet.lab_controller import LabController
 
             self._lab = LabController(self, mqtt=self.mqtt, router=self._commands.router, move=self._commands.move,
-                                      semantic_client=lambda: self._semantic_client)
+                                      semantic_client=lambda: self._semantic_client,
+                                      on_breakdown=self._on_lab_breakdown)
 
         self.mqtt.start()
 
@@ -895,8 +910,18 @@ class RobotGatewayNode(Node):
         )
         if bool(self.get_parameter("auto_localize_enabled").get_parameter_value().bool_value):
             self._register_auto_localize(router)
+            if bool(self.get_parameter("scan_fit_check_enabled").get_parameter_value().bool_value):
+                self._setup_scan_fit_check()
         if self._mapping_enabled:
             self._register_mapping(router)
+        if bool(self.get_parameter("costmap_filter_guard_enabled").get_parameter_value().bool_value):
+            try:
+                from warotrans_fleet.costmap_filter_guard import CostmapFilterGuard
+
+                self._filter_guard = CostmapFilterGuard(self)
+                self.get_logger().info("COSTMAP_FILTER guard ready (keep-out / speed servers kept active)")
+            except Exception as exc:  # noqa: BLE001 - never block the gateway start over it
+                self.get_logger().warning(f"[CostmapFilterGuard] not started: {type(exc).__name__}: {exc}")
         self._register_system_actions(router)
         if self._semantic_client is not None:
             self._register_step_back(router)
@@ -1088,6 +1113,111 @@ class RobotGatewayNode(Node):
         router.register(self._auto_localize_handler)
         self.get_logger().info(f"AUTO_LOCALIZE ready: localizer={ros.localizer} scan={scan_topic} spin={ros.can_spin}")
 
+    def _setup_scan_fit_check(self) -> None:
+        from warotrans_fleet.scan_fit_check import ScanFitMonitor
+
+        self._scan_fit = ScanFitMonitor(
+            min_ratio=self._float_param("scan_fit_min_ratio"),
+            bad_checks=int(self.get_parameter("scan_fit_bad_checks").value),
+        )
+        self._heal_gate = None
+        self._heal_running = False
+        if bool(self.get_parameter("localization_heal_enabled").get_parameter_value().bool_value):
+            from warotrans_fleet.localization_heal import HealGate
+
+            self._heal_gate = HealGate(
+                still_sec=self._float_param("localization_heal_still_sec"),
+                cooldown_sec=self._float_param("localization_heal_cooldown_sec"),
+            )
+            self._initial_pose_publisher()  # matched with AMCL long before a heal publishes on it
+        self.create_timer(1.0, self._check_scan_fit)
+        self.get_logger().info(
+            f"SCAN_FIT check ready: min_ratio={self._scan_fit.min_ratio} bad_checks={self._scan_fit.bad_checks} "
+            f"heal={'on' if self._heal_gate is not None else 'off'}")
+
+    def _check_scan_fit(self) -> None:
+        """1 Hz: does the latest scan, laid on the map at the current map->base pose, end on walls (scan_fit_check.py)."""
+        from warotrans_fleet.scan_fit_check import fit_ratio
+
+        monitor = getattr(self, "_scan_fit", None)
+        ros = getattr(self, "_auto_localize_ros", None)
+        if monitor is None or ros is None or self._mapping_active():
+            return
+        gate = getattr(self, "_heal_gate", None)
+        if gate is not None:
+            gate.observe_motion(time.monotonic(), self._lin_vel, self._ang_vel)
+        try:
+            field_ = ros.get_field()
+            points = ros.latest_points(max_age_sec=1.0)
+            if field_ is None or points is None:
+                return
+            tf = self._tf_buffer.lookup_transform(self._map_frame, self._base_frame, Time(), timeout=Duration(seconds=0.05))
+            t, q = tf.transform.translation, tf.transform.rotation
+            x, y, yaw = float(t.x), float(t.y), quaternion_to_yaw(q.x, q.y, q.z, q.w)
+            ratio = fit_ratio(field_, x, y, yaw, points)
+            verdict = monitor.observe(ratio, len(points))
+        except Exception as exc:  # noqa: BLE001 - a check that cannot run must never take the gateway down
+            self.get_logger().debug(f"[ScanFit] skipped: {type(exc).__name__}: {exc}")
+            return
+        if verdict == "LOST":
+            self.get_logger().error(
+                f"[ScanFit] LOST: the scan does not fit the map at x={x:.3f} y={y:.3f} yaw={yaw:.3f} "
+                f"(ratio {ratio:.2f} < {monitor.min_ratio} for {monitor.bad_checks} s): not LOCALIZED until a new pose")
+        elif verdict == "OK":
+            self.get_logger().info(f"[ScanFit] OK again: ratio {ratio:.2f} at x={x:.3f} y={y:.3f} yaw={yaw:.3f}")
+        self._maybe_heal(field_, points, x, y, yaw)
+
+    def _maybe_heal(self, field_, points, x: float, y: float, yaw: float) -> None:
+        """Start a heal (worker thread) when the gate allows one (localization_heal.HealGate)."""
+        from warotrans_fleet.localization_heal import untrusted_reason
+
+        gate = getattr(self, "_heal_gate", None)
+        if gate is None or self._heal_running or self._amcl_readiness is None:
+            return
+        why = untrusted_reason(self._amcl_readiness.blocking_reason(), self._scan_fit.lost)
+        auto = getattr(self, "_auto_localize_handler", None)
+        busy = (auto is not None and auto.running) or self._relocalize_required or self._mapping_active()
+        now = time.monotonic()
+        if why is None or not gate.due(now, untrusted=True, operator_pose=self._amcl_readiness.operator_pose, busy=busy):
+            return
+        gate.attempted(now)
+        self._heal_running = True
+        threading.Thread(
+            target=self._heal_worker, args=(field_, list(points), x, y, yaw, why), name="localization-heal", daemon=True,
+        ).start()
+
+    def _heal_worker(self, field_, points, x: float, y: float, yaw: float, why: str) -> None:
+        from warotrans_fleet.localization_heal import healed_pose
+
+        log = self.get_logger()
+        try:
+            started = time.monotonic()
+            got = healed_pose(field_, points, x, y, yaw)
+            took = time.monotonic() - started
+            if got is None:
+                log.warning(
+                    f"[LocalizationHeal] {why}: no confident match near x={x:.3f} y={y:.3f} yaw={yaw:.3f} "
+                    f"({took:.1f} s): an operator pose is needed")
+                return
+            gate = self._heal_gate
+            now_pose = self._auto_localize_ros.current_pose()
+            if gate is None or not gate.still(time.monotonic()) or now_pose is None or (
+                    math.hypot(now_pose[0] - x, now_pose[1] - y) > 0.02
+                    or abs(math.atan2(math.sin(now_pose[2] - yaw), math.cos(now_pose[2] - yaw))) > 0.03):
+                log.info(f"[LocalizationHeal] {why}: the robot or its pose moved during the match: discarded")
+                return
+            hx, hy, hyaw, fit = got
+            dyaw = math.atan2(math.sin(hyaw - yaw), math.cos(hyaw - yaw))
+            log.warning(
+                f"[LocalizationHeal] {why}: AMCL x={x:.3f} y={y:.3f} yaw={yaw:.3f} -> x={hx:.3f} y={hy:.3f} "
+                f"yaw={hyaw:.3f} (shift {math.hypot(hx - x, hy - y):.3f} m, {dyaw:+.3f} rad, fit {fit:.2f}, "
+                f"{took:.1f} s): AMCL re-seeded")
+            self._publish_initial_pose(hx, hy, hyaw)
+        except Exception as exc:  # noqa: BLE001 - a heal that fails must never take the gateway down
+            log.error(f"[LocalizationHeal] failed: {type(exc).__name__}: {exc}")
+        finally:
+            self._heal_running = False
+
     def _register_mapping(self, router) -> None:
         from warotrans_fleet.mapping_ros import MappingRos
         from warotrans_fleet.mapping_session import MappingController, StartMappingHandler, StopMappingHandler
@@ -1175,6 +1305,17 @@ class RobotGatewayNode(Node):
             # Manual drive outside traffic control only to build a map, always with Drive Assist.
             self._teleop.handle({**body, "assist": True})
 
+    def _lab_broken_down(self) -> bool:
+        """Fault Injection Lab PR-01 is on (only with LAB_ENABLED): the robot must not drive."""
+        lab = getattr(self, "_lab", None)
+        return lab is not None and lab.broken_down()
+
+    def _on_lab_breakdown(self, broken: bool) -> None:
+        # Shut the gate at once (as STOP does); when repaired the traffic client opens it again on its next tick, only
+        # with a grant to drive on.
+        if broken:
+            self._publish_authority_ok(False)
+
     def _on_motion_hold_changed(self, held: bool) -> None:
         # Close the gate at once on STOP; on RESUME the traffic client opens it again on its next tick, only if
         # there is a grant to drive on.
@@ -1186,10 +1327,11 @@ class RobotGatewayNode(Node):
 
         from geometry_msgs.msg import PoseWithCovarianceStamped
 
-        pub = getattr(self, "_initial_pose_pub", None)
-        if pub is None:
-            pub = self.create_publisher(PoseWithCovarianceStamped, self._str_param("initial_pose_topic"), 10)
-            self._initial_pose_pub = pub
+        pub = self._initial_pose_publisher()
+        # x, y is the chassis centre (base_frame: Host endpoints, telemetry, scan matching); AMCL takes /initialpose as
+        # its own base_frame_id, the turning centre (nav2_base_frame). RBT-001: 0.05 m apart along the heading.
+        offset = self._goal_base_offset()
+        x, y = x - offset * math.cos(yaw), y - offset * math.sin(yaw)
         msg = PoseWithCovarianceStamped()
         msg.header.frame_id = self._map_frame
         # Stamp 0 = "latest": AMCL refuses a stamp ahead of its TF ("extrapolation into the future").
@@ -1204,6 +1346,15 @@ class RobotGatewayNode(Node):
         msg.pose.covariance = covariance
         pub.publish(msg)
 
+    def _initial_pose_publisher(self):
+        from geometry_msgs.msg import PoseWithCovarianceStamped
+
+        pub = getattr(self, "_initial_pose_pub", None)
+        if pub is None:
+            pub = self.create_publisher(PoseWithCovarianceStamped, self._str_param("initial_pose_topic"), 10)
+            self._initial_pose_pub = pub
+        return pub
+
     def _publish_authority_ok(self, ok: bool) -> None:
         from std_msgs.msg import Bool, String
 
@@ -1212,6 +1363,10 @@ class RobotGatewayNode(Node):
             ok = True
         # RB-03: a STOP hold wins over any grant: the gate drops every velocity until RESUME.
         if self._motion_hold.held:
+            ok = False
+        # Fault Injection Lab PR-01: a broken-down robot drives nowhere, not even to map.
+        broken = self._lab_broken_down()
+        if broken:
             ok = False
 
         pub = getattr(self, "_authority_ok_pub", None)
@@ -1227,7 +1382,9 @@ class RobotGatewayNode(Node):
             self._last_logged_block_reason: Optional[str] = None
 
         reason = "OK"
-        if not ok and self._motion_hold.held:
+        if not ok and broken:
+            reason = "LAB_DRIVE_FAULT"
+        elif not ok and self._motion_hold.held:
             reason = f"MOTION_HOLD_{self._motion_hold.mode or 'STOP'}"
         elif not ok:
             semantic = getattr(self, "_semantic_client", None)
@@ -1307,6 +1464,11 @@ class RobotGatewayNode(Node):
             goal = poses[-1] if poses else None
             # Only plans of the backend NAVIGATE being executed are proposed (no command: never granted).
             client.on_plan(poses, goal=goal, command_id=self._commands.move.active_command_id)
+            try:
+                # A heading-free goal takes the heading this path arrives with (no half turn on the goal).
+                self._commands.move.on_nav2_plan(poses)
+            except Exception as exc:  # noqa: BLE001 - never lose the traffic proposal over it
+                self.get_logger().warning(f"[GoalYawFollowsPlan] skipped: {type(exc).__name__}: {exc}")
 
         link_was_up = [False]
 
@@ -1638,6 +1800,8 @@ class RobotGatewayNode(Node):
         if self._amcl_readiness is not None:
             self._amcl_readiness.on_initial_pose()
             self.get_logger().info("operator initial pose received (/initialpose)")
+        if getattr(self, "_scan_fit", None) is not None:
+            self._scan_fit.reset()
 
     def _on_goal_status(self, msg) -> None:
         self._nav_tracker.update_from_status_list([int(s.status) for s in msg.status_list])
@@ -1698,6 +1862,10 @@ class RobotGatewayNode(Node):
                 if reason is not None:
                     # Fresh TF of an unconfirmed pose: report the pose, never LOCALIZED (MOVE is rejected).
                     return pose, "UNKNOWN"
+            scan_fit = getattr(self, "_scan_fit", None)
+            if scan_fit is not None and scan_fit.lost:
+                # The scan does not fit the map at this pose (scan_fit_check.py): never LOCALIZED, nothing is granted.
+                return pose, "UNKNOWN"
             self._log_localization_jump(pose)
             return self._loc_hysteresis.on_good(pose)
         except TransformException:
@@ -1756,7 +1924,7 @@ class RobotGatewayNode(Node):
             linear_velocity=self._lin_vel,
             angular_velocity=self._ang_vel,
             current_command_id=self._commands.move.active_command_id,
-            error_code=None,
+            error_code="ROBOT_DRIVE_FAULT" if self._lab_broken_down() else None,
             motion_hold=self._motion_hold.held,
             battery=self._battery_fields(),
         )

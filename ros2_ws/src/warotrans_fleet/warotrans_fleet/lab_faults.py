@@ -12,6 +12,9 @@ What each scenario does on the robot (the gateway applies the side effects; this
   NAV-02  the next MOVE is accepted but not driven until the TTL ends
   MAP-01  traffic plans proposed with another map fingerprint
   OPS-04  after the next command result, a contradicting result for the same command is sent again
+  PR-01   the robot breaks down until the injection is cleared (or its TTL, up to an hour, ends): the gate drops every
+          velocity, the running NAVIGATE ends FAILED with ROBOT_DRIVE_FAULT, new motion commands are refused and the
+          telemetry reports ROBOT_DRIVE_FAULT, as with a broken drive. Cargo stays on it (payload recovery demos).
 """
 
 from __future__ import annotations
@@ -21,8 +24,12 @@ import hashlib
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional
 
-ROBOT_SCENARIOS = frozenset({"IOT-01", "IOT-02", "IOT-03", "NAV-01", "NAV-02", "MAP-01", "OPS-04"})
+BREAKDOWN_SCENARIO = "PR-01"
+BREAKDOWN_ERROR = "ROBOT_DRIVE_FAULT"
+ROBOT_SCENARIOS = frozenset({"IOT-01", "IOT-02", "IOT-03", "NAV-01", "NAV-02", "MAP-01", "OPS-04", BREAKDOWN_SCENARIO})
 MAX_TTL_SEC = 900.0
+# A breakdown stays for a whole payload recovery (people take several minutes): an hour at most, as the Host allows.
+BREAKDOWN_MAX_TTL_SEC = 3600.0
 # A point no map contains: Nav2's planner refuses it (goal outside the costmap) and the goal aborts for real.
 UNREACHABLE_GOAL = (-500.0, -500.0)
 # MAP-01 reports another bundle's fingerprint. It must look like a real one (a hex digest of the same length): a name
@@ -70,8 +77,9 @@ class LabFaults:
             ttl = float(body.get("ttlSeconds"))
         except (TypeError, ValueError) as exc:
             raise LabMessageError("ttlSeconds must be a number") from exc
-        if not 0 < ttl <= MAX_TTL_SEC:
-            raise LabMessageError(f"ttlSeconds must be 0..{MAX_TTL_SEC:.0f}")
+        limit = BREAKDOWN_MAX_TTL_SEC if scenario == BREAKDOWN_SCENARIO else MAX_TTL_SEC
+        if not 0 < ttl <= limit:
+            raise LabMessageError(f"ttlSeconds must be 0..{limit:.0f}")
         params = {str(k): str(v) for k, v in (body.get("parameters") or {}).items()}
         fault = ActiveFault(injection_id, scenario, now + ttl, params)
         if scenario == "NAV-01":
@@ -91,6 +99,11 @@ class LabFaults:
     # ------------------------------------------------------------------ queries used by the gateway
     def is_active(self, scenario: str) -> bool:
         return scenario in self.active
+
+    def broken_down(self, now: float) -> bool:
+        """PR-01: the drive is "broken" (until cleared, or its TTL passed even before the 1 s expiry tick runs)."""
+        f = self.active.get(BREAKDOWN_SCENARIO)
+        return f is not None and now < f.expires_at
 
     def mqtt_cut_until(self) -> Optional[float]:
         f = self.active.get("IOT-01")

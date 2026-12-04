@@ -659,3 +659,42 @@ def test_a_backend_cancel_during_a_replan_cancel_wins():
     assert len(h.nav.goals) == 1                # not re-sent
     assert h.recorder.results and h.recorder.results[0]["outcome"] == "CANCELED"
 
+
+
+def test_a_robot_stopped_just_beyond_the_tolerance_has_arrived_not_blocked():
+    """Lab V030 2026-12-01 H3: 0.09 m from EP-OUTBOUND (tolerance 0.08), stopped for good: arrived, not BLOCKED."""
+    h = Harness(traffic_mode="semantic_active", traffic_hold_active=lambda: False, obstacle_wait_sec=8.0,
+                arrival_pose=lambda: (4.25, 2.10 - 0.09, 1.5708))
+    h.send(navigate(CMD, timeoutSeconds=900, positionTolerance=0.08))
+    h.nav.accept()
+    h.nav.feedback(0.09)
+    h.tick(9.0)
+    h.nav.finish(STATUS_CANCELED)
+    assert h.recorder.results[0]["outcome"] == "SUCCEEDED"
+
+
+def test_a_robot_stopped_well_short_of_the_goal_is_still_blocked():
+    h = Harness(traffic_mode="semantic_active", traffic_hold_active=lambda: False, obstacle_wait_sec=8.0,
+                arrival_pose=lambda: (4.25, 2.10 - 0.20, 1.5708))
+    h.send(navigate(CMD, timeoutSeconds=900, positionTolerance=0.08))
+    h.nav.accept()
+    h.nav.feedback(0.20)
+    h.tick(9.0)
+    h.nav.finish(STATUS_CANCELED)
+    assert h.recorder.results[0]["errorCode"] == "NAVIGATION_BLOCKED"
+
+
+def test_lab_drive_fault_stops_the_goal_and_fails_the_move():
+    """Fault Injection Lab PR-01 on a real robot: Nav2's goal is cancelled, the MOVE ends FAILED ROBOT_DRIVE_FAULT."""
+    h = Harness()
+    h.send(navigate(CMD))
+    h.nav.accept()
+    assert h.move.drive_fault("ROBOT_DRIVE_FAULT", "drive fault (lab)") == CMD
+    assert len(h.nav.cancel_requests) == 1
+    h.nav.answer_cancel(True)
+    assert h.recorder.results == []  # the robot is standing only once Nav2 says so
+    h.nav.finish(STATUS_CANCELED)
+    result = h.recorder.results[0]
+    assert result["outcome"] == "FAILED" and result["errorCode"] == "ROBOT_DRIVE_FAULT"
+    assert h.move.active_command_id is None
+    assert h.move.drive_fault("ROBOT_DRIVE_FAULT", "again") is None  # idle: nothing to stop

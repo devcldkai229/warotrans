@@ -74,6 +74,11 @@ UPDATE execution.jobs SET status = 'CANCELLED', completed_at = coalesce(complete
  WHERE status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED');
 UPDATE transportation.transport_requests SET status = 'CANCELLED'
  WHERE status NOT IN ('COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'CANCELLED', 'REJECTED');
+-- Their open lines too: an open line keeps its container "in a transport request" (no voucher, no new request).
+UPDATE transportation.transport_request_details d SET status = 'CANCELLED', updated_at = now()
+  FROM transportation.transport_requests r
+ WHERE r.id = d.transport_request_id AND r.status = 'CANCELLED'
+   AND d.status IN ('PENDING', 'QUEUED', 'IN_PROGRESS', 'CANCEL_PENDING_RECOVERY');
 COMMIT;""")
         print(json.dumps({"target": a.target_db, "cleanup": "E2E-* robots removed" if exists == "t" else "no schema yet"}))
         return 0
@@ -121,7 +126,9 @@ COMMIT;""")
         alias_rows = None
 
     copy: list[tuple[str, str, list]] = []  # (table, delete-where, rows), parents first
-    copy.append(("warehouse.warehouses", f"id = '{wh_id}'", rows(src, "warehouse.warehouses", f"id = '{wh_id}'")))
+    # Kept when it is already there: containers made in the test database reference it (FK), so it cannot be replaced.
+    if not psql(a.target_db, f"SELECT 1 FROM warehouse.warehouses WHERE id = '{wh_id}';"):
+        copy.append(("warehouse.warehouses", f"id = '{wh_id}'", rows(src, "warehouse.warehouses", f"id = '{wh_id}'")))
     copy.append(("navigation.map_versions", f"id = '{map_id}'", maps))
     for t in ("endpoints", "edges", "zones", "endpoint_groups"):
         copy.append((f"navigation.{t}", f"map_version_id = '{map_id}'", rows(src, f"navigation.{t}", f"map_version_id = '{map_id}'")))

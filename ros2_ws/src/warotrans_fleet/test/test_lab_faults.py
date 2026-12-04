@@ -71,3 +71,17 @@ def test_clock_offset_default_and_parameter():
     assert lab.clock_offset_s() == 0.0
     lab.handle(msg("IOT-03", offset_s="60"), 0.0)
     assert lab.clock_offset_s() == 60.0
+
+
+def test_breakdown_lasts_until_cleared_or_its_hour():
+    from warotrans_fleet.lab_faults import BREAKDOWN_MAX_TTL_SEC
+
+    lab = LabFaults(enabled=True)
+    assert not lab.broken_down(0.0)
+    lab.handle(msg("PR-01", ttl=BREAKDOWN_MAX_TTL_SEC), 0.0)  # past the 900 s of the other faults: a recovery demo
+    assert lab.broken_down(1000.0)
+    assert not lab.broken_down(BREAKDOWN_MAX_TTL_SEC)  # over even before the expiry tick removes it
+    assert lab.handle(msg("PR-01", action="clear"), 10.0)[0] == "clear"
+    assert not lab.broken_down(10.0)
+    with pytest.raises(LabMessageError):
+        lab.handle(msg("PR-01", ttl=BREAKDOWN_MAX_TTL_SEC + 1), 0.0)

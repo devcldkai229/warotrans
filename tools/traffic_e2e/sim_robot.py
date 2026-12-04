@@ -57,6 +57,11 @@ class Step:
 # in a yard stood until the NAVIGATE timed out). WARO_E2E_NAV_COLLISION=0 turns it off (the older, gate-only sim).
 NAV_COLLISION = os.environ.get("WARO_E2E_NAV_COLLISION", "1") != "0"
 NAV_LOOKAHEAD_M = 0.20
+# Fault Injection Lab PR-01 (/api/lab, Lab:Enabled): the robot breaks down until the injection is stopped or its TTL ends.
+# It stands still, reports this error code (the Host gives a faulted robot no work) and every NAVIGATE aborts, as Nav2
+# does on a dead drive. Nothing else changes: it stays online and localized, its cargo stays on it.
+BREAKDOWN_SCENARIO = "PR-01"
+BREAKDOWN_ERROR = "ROBOT_DRIVE_FAULT"
 NAV_STOP_GAP_M = 0.03
 
 
@@ -122,6 +127,8 @@ class StraightLineNav:
             self.blocked_since = None
         callbacks.on_response(True, None)
         self._robot.publish_plan()
+        if self._robot.broken:
+            self._robot.abort_soon()  # a dead drive: Nav2 takes the goal, the controller fails at once
 
     def cancel_goal(self, ticket: GoalTicket, on_response) -> None:
         on_response(True, "ERROR_NONE")
@@ -286,6 +293,7 @@ class SimRobot:
         else:
             self.half_l, self.half_w, self.offset = 0.16, 0.13, 0.05
         self.nav_blocked_ticks = 0
+        self.breakdown: Optional[tuple[str, float]] = None  # (injectionId, monotonic end) of a PR-01 lab fault
         SimRobot.REGISTRY.append(self)
         self.prefix, self.map_code = prefix.rstrip("/"), map_code
         self.speed, self.progress_timeout_sec = speed, progress_timeout_sec
@@ -309,7 +317,7 @@ class SimRobot:
             port=port,
             client_id=f"e2e-sim-{code}",
             client_factory=default_paho_factory,
-            subscribe_topic=[self.topic("command"), f"{self.prefix}/traffic/epoch"],
+            subscribe_topic=[self.topic("command"), f"{self.prefix}/traffic/epoch", self.topic("lab")],
             on_message=self._on_message,
         )
         self.client = SemanticTrafficClient(
@@ -343,6 +351,8 @@ class SimRobot:
             ignore_goal_yaw=True,
         )
         hold_log = logging.getLogger(f"sim.{code}.hold")
+        # Like the real gateway's LabController (PR-01): a broken-down robot refuses every drive it is sent.
+        self.stack.router.interceptor = self._lab_intercept
         self.stack.router.register(StopCommandHandler(self.motion_hold, self.stack.move.halt, self._on_motion_hold_changed, hold_log))
         self.stack.router.register(ResumeCommandHandler(self.motion_hold, self._on_motion_hold_changed, hold_log))
         # STEP_BACK as the gateway registers it; the guarded BackUp is a straight reverse in _tick while the gate is open.
@@ -370,6 +380,22 @@ class SimRobot:
         # its scan always matches: same ACK / RESULT contract, the true pose as the match.
         self.auto_localizes = 0
         self.stack.router.register(_SimAutoLocalizeHandler(self))
+        # LOCALIZE as the gateway registers it (operator re-localize; payload recovery "carried by hand to EP-PARKING-A"):
+        # the real robot publishes /initialpose there. A sim robot has no belief apart from its pose, and the Host only
+        # sends it once people put the robot there, so the pose jumps (= carry_to). Home sim 2026-12-04: without it the
+        # LOCALIZE was refused UNSUPPORTED_COMMAND and the carried robot's body stayed in the middle of the lane.
+        from warotrans_fleet.control_command_handlers import LocalizeCommandHandler
+
+        self.localizes: list[tuple[float, float, float]] = []
+
+        def _localize(x: float, y: float, yaw: float) -> None:
+            self.carry_to(x, y)
+            self.yaw = yaw
+            self.localized = True
+            self.localizes.append((x, y, yaw))
+
+        self.stack.router.register(LocalizeCommandHandler(
+            _localize, busy=lambda: self.stack.move.active_command_id is not None, log=hold_log))
         self._threads: list[threading.Thread] = []
 
     # ------------------------------------------------------------------ lifecycle
@@ -416,8 +442,51 @@ class SimRobot:
 
     # ------------------------------------------------------------------ downlink
 
+    # ------------------------------------------------------------------ Fault Injection Lab (PR-01 only)
+
+    @property
+    def broken(self) -> bool:
+        return self.breakdown is not None and time.monotonic() < self.breakdown[1]
+
+    def abort_soon(self) -> None:
+        """The running goal aborts, as Nav2 reports it a moment later (never inside the call that sent it)."""
+        def _abort() -> None:
+            with self._lock:
+                if self.nav.callbacks is not None and self.broken:
+                    self.nav._finish(STATUS_ABORTED)
+        threading.Timer(0.3, _abort).start()
+
+    def _lab_intercept(self, command, session):
+        from warotrans_fleet.command_router import AckDecision
+        from warotrans_fleet.control_command_handlers import STEP_BACK
+        from warotrans_fleet.command_contract import NAVIGATE_TO_POSE
+
+        if command.command_type in (NAVIGATE_TO_POSE, STEP_BACK) and self.broken:
+            log.warning("%s LAB %s refuses %s %s", self.code, BREAKDOWN_SCENARIO, command.command_type, command.command_id)
+            return AckDecision.reject(BREAKDOWN_ERROR, "robot broken down (Fault Injection Lab PR-01)")
+        return None
+
+    def _on_lab(self, body: dict[str, Any]) -> None:
+        if body.get("scenarioId") != BREAKDOWN_SCENARIO:
+            return  # the other lab faults are the real gateway's (lab_faults.py)
+        injection = str(body.get("injectionId") or "")
+        if body.get("action") == "inject":
+            ttl = min(max(float(body.get("ttlSeconds") or 0), 1.0), 3600.0)
+            self.breakdown = (injection, time.monotonic() + ttl)
+            log.warning("%s LAB %s: broken down for %.0f s", self.code, BREAKDOWN_SCENARIO, ttl)
+            # As the real gateway (lab_controller.py): its running MOVE ends FAILED ROBOT_DRIVE_FAULT (Nav2's goal is
+            # cancelled first); the gate stays shut while it lasts (_tick).
+            threading.Thread(target=self.stack.move.drive_fault,
+                             args=(BREAKDOWN_ERROR, "drive fault (Fault Injection Lab PR-01)"), daemon=True).start()
+        elif body.get("action") == "clear" and self.breakdown is not None and self.breakdown[0] == injection:
+            self.breakdown = None
+            log.warning("%s LAB %s cleared: drives again", self.code, BREAKDOWN_SCENARIO)
+
     def _on_message(self, topic: str, body: dict[str, Any]) -> None:
         with self._lock:
+            if topic.endswith("/lab"):
+                self._on_lab(body)
+                return
             if topic.endswith("/traffic/epoch"):
                 before = self.client.known_epoch
                 self.client.on_epoch(body)
@@ -470,7 +539,7 @@ class SimRobot:
             navigation_status=self.stack.move.navigation_status,
             localization_status="LOCALIZED" if self.localized else "NOT_LOCALIZED",
             linear_velocity=0.0, angular_velocity=0.0, current_command_id=self.stack.move.active_command_id,
-            motion_hold=self.motion_hold.held))
+            motion_hold=self.motion_hold.held, error_code=BREAKDOWN_ERROR if self.broken else None))
 
     def _tick(self) -> None:
         with self._lock:
@@ -498,7 +567,9 @@ class SimRobot:
                 self.publish_authority_state()
             ok = self.client.tick(pose)
             self.gate_log.append((time.monotonic(), ok, self.client.last_block_reason))
-            gate_open = self._gate.decide(time.monotonic()).forward and not self.motion_hold.held
+            if self.breakdown is not None and not self.broken:
+                self.breakdown = None  # the TTL ended: it drives again, as the gateway's faults end by themselves
+            gate_open = self._gate.decide(time.monotonic()).forward and not self.motion_hold.held and not self.broken
             self._tick_ok = ok
             if self._reverse_left > 0.0:
                 if gate_open and not self.robot_in_the_way(-math.cos(self.yaw), -math.sin(self.yaw), forward=False):
@@ -554,6 +625,11 @@ class SimRobot:
         if dx or dy:
             self.yaw = math.atan2(dy, dx)
         self.steps.append(Step(time.monotonic(), self.x, self.y, self._tick_ok))
+
+    def carry_to(self, x: float, y: float) -> None:
+        """People carried the (failed, held) robot here: its pose jumps, and no drive step is recorded (it did not move
+        under its own power, so the "never move without authority" check does not apply)."""
+        self.x, self.y = x, y
 
     # ------------------------------------------------------------------ assertions helpers
 

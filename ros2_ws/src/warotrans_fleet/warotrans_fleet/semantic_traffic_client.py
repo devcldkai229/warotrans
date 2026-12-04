@@ -193,7 +193,11 @@ class SemanticTrafficClient:
         real = float(last[2])
         if _angle_between(real, yaw0) <= _STRAIGHT_MAX_TURN_RAD:
             return out
-        out[0] = (x0, y0, round(real, 1))
+        # Where it really stands too (to 2 cm, so the hash does not change with every reading): the plan's start is the
+        # turning centre moved to the chassis centre along the PATH heading; facing the other way that is up to 10 cm
+        # off the chassis centre the gate checks, and the turning circle granted there left the robot's own turn outside
+        # the permit (lab V030 2026-12-01 H5: RBT-001 held for good at PARKING-A, OUTSIDE_RESERVATION).
+        out[0] = (round(float(last[0]) / 0.02) * 0.02, round(float(last[1]) / 0.02) * 0.02, round(real, 1))
         return out
 
     def _publish_plan_proposal(

@@ -10,6 +10,10 @@ lab messages are ignored. Side effects:
   NAV-02  CommandRouter.interceptor accepts the next NAVIGATE_TO_POSE without driving; FAILED when the TTL ends
   MAP-01  the semantic traffic client proposes with a fake fingerprint, restored at the end
   OPS-04  CommandRouter.after_result: 2 s after the next result, the same command reported with the opposite outcome
+  PR-01   breakdown: on_breakdown(True) closes the authority gate (every velocity dropped), MoveCommandHandler.drive_fault
+          ends the running NAVIGATE FAILED with ROBOT_DRIVE_FAULT, CommandRouter.interceptor refuses NAVIGATE / STEP_BACK
+          and the gateway's telemetry reports ROBOT_DRIVE_FAULT; cleared (or its TTL over): on_breakdown(False), it
+          drives again on its next grant
 """
 
 from __future__ import annotations
@@ -24,12 +28,18 @@ from typing import Any, Callable, Optional
 
 from warotrans_fleet.command_contract import NAVIGATE_TO_POSE, OUTCOME_FAILED, ERROR_NAVIGATION_FAILED
 from warotrans_fleet.command_router import AckDecision
-from warotrans_fleet.lab_faults import ActiveFault, LabFaults, LabMessageError, contradicting_outcome
+from warotrans_fleet.control_command_handlers import STEP_BACK
+from warotrans_fleet.lab_faults import (BREAKDOWN_ERROR, BREAKDOWN_SCENARIO, ActiveFault, LabFaults, LabMessageError,
+                                        contradicting_outcome)
+
+# Commands that would drive a broken-down robot (PR-01): refused while it lasts.
+_MOTION_COMMANDS = frozenset({NAVIGATE_TO_POSE, STEP_BACK})
 from warotrans_fleet.payload_builder import new_message_id, utc_now_iso
 
 
 class LabController:
-    def __init__(self, node, *, mqtt, router, move, semantic_client: Callable[[], Any]) -> None:
+    def __init__(self, node, *, mqtt, router, move, semantic_client: Callable[[], Any],
+                 on_breakdown: Optional[Callable[[bool], None]] = None) -> None:
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
         from std_msgs.msg import String
         from std_srvs.srv import Empty
@@ -39,6 +49,8 @@ class LabController:
         self._mqtt = mqtt
         self._router = router
         self._semantic_client = semantic_client
+        self._move = move
+        self._on_breakdown = on_breakdown
         self._faults = LabFaults(enabled=True)
         self._lock = threading.Lock()
         self._frozen: dict[str, Any] = {}  # injection id -> CommandSession held by NAV-02
@@ -55,6 +67,11 @@ class LabController:
         node.create_timer(1.0, self._tick)
         self._publish_state()
         self._log.warning("FAULT INJECTION LAB ENABLED on this robot (test bench only)")
+
+    def broken_down(self) -> bool:
+        """PR-01 is on: the robot must not drive (the gateway's gate and telemetry ask every tick)."""
+        with self._lock:
+            return self._faults.broken_down(time.monotonic())
 
     # ------------------------------------------------------------------ inbound
     def on_message(self, body: dict) -> None:
@@ -96,6 +113,11 @@ class LabController:
                 if self._real_fingerprint is None:
                     self._real_fingerprint = client.fingerprint
                 client.fingerprint = self._faults.fingerprint(self._real_fingerprint)
+        elif sid == BREAKDOWN_SCENARIO:
+            if self._on_breakdown is not None:
+                self._on_breakdown(True)  # gate shut first: not one more velocity reaches the wheels
+            stopped = self._move.drive_fault(BREAKDOWN_ERROR, "drive fault (Fault Injection Lab PR-01)")
+            self._log.warning(f"[Lab] PR-01 robot broken down: gate shut, running command {stopped or '-'} failed")
 
     def _undo(self, fault: ActiveFault) -> None:
         sid = fault.scenario_id
@@ -108,6 +130,10 @@ class LabController:
             if client is not None and self._real_fingerprint is not None:
                 client.fingerprint = self._real_fingerprint
             self._real_fingerprint = None
+        elif sid == BREAKDOWN_SCENARIO:
+            if self._on_breakdown is not None:
+                self._on_breakdown(False)
+            self._log.warning("[Lab] PR-01 repaired: the robot drives again on its next grant")
         elif sid == "NAV-02":
             session = self._frozen.pop(fault.injection_id, None)
             if session is not None and not session.is_completed:
@@ -148,6 +174,9 @@ class LabController:
             return self._faults.divert_goal()
 
     def _intercept(self, command, session) -> Optional[AckDecision]:
+        if command.command_type in _MOTION_COMMANDS and self.broken_down():
+            self._log.warning(f"[Lab] PR-01 refuses {command.command_type} {command.command_id}: robot broken down")
+            return AckDecision.reject(BREAKDOWN_ERROR, "robot broken down (Fault Injection Lab PR-01)")
         if command.command_type != NAVIGATE_TO_POSE:
             return None
         with self._lock:

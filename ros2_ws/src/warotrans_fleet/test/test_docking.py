@@ -295,6 +295,16 @@ def test_a_robot_within_tolerance_but_turned_away_only_turns_in_place(geometry):
     assert abs(poses[0][0] - 0.37) < 1e-9 and abs(poses[0][2]) < 1e-9
 
 
+def test_the_turn_in_place_is_proposed_to_traffic_from_the_heading_it_stands_at(geometry):
+    # Lab V030 2026-12-01: the align turned on the grant of an earlier plan; the gate held it outside that permit.
+    where = Where((0.37, 1.0, 0.73))
+    nav, inner, follow, proposals = _nav(geometry, where)
+    nav.send_goal(NavGoal("c6f", "map", 0.30, 1.0, 0.0, position_tolerance=0.30), GoalTicket(), Sink().callbacks())
+    assert len(proposals) == 1
+    start, end = proposals[0][0], proposals[0][-1]
+    assert start == pytest.approx((0.37, 1.0, 0.73)) and end[2] == pytest.approx(0.0)
+
+
 def test_without_a_position_tolerance_the_configured_arrive_distance_applies(geometry):
     where = Where((2.5, 1.0, math.pi))
     nav, inner, follow, _ = _nav(geometry, where)

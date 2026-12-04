@@ -35,6 +35,9 @@ CAMERA="${CAMERA:-true}"
 EVIDENCE_ENV="$HOME/.config/warotrans/evidence.env"
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}"
 MODE="${MODE:-lan}"
+# Fault Injection Lab (/lab on the backend, Lab:Enabled there too): LAB_ENABLED=true makes the gateway obey lab faults
+# (lidar stop, MQTT cut, a breakdown that holds the motors ...). Test robots only; kept for restart like the rest.
+export LAB_ENABLED="${LAB_ENABLED:-false}"
 CLOUD_ENV="$HOME/.config/warotrans/cloud.env"
 
 start_camera() {
@@ -90,7 +93,7 @@ case "$ACTION" in
       false) AMCL_PARAMS="$SRC/warotrans_localization/config/amcl_wheel_only.yaml" ;;
       *) echo "EKF must be true or false"; exit 2 ;;
     esac
-    echo "robot_code=$ROBOT_CODE domain=$ROS_DOMAIN_ID motors_enabled=$MOTORS ekf=$EKF bundle=$BUNDLE mode=$MODE broker=$BROKER"
+    echo "robot_code=$ROBOT_CODE domain=$ROS_DOMAIN_ID motors_enabled=$MOTORS ekf=$EKF bundle=$BUNDLE mode=$MODE broker=$BROKER lab=$LAB_ENABLED"
     setsid nohup ros2 launch warotrans_bringup navigation.launch.py \
       map:="$BUNDLE/map.yaml" lanes_json:="$BUNDLE/lanes.json" \
       extra_params_file:="$SRC/warotrans_navigation/config/nav2_params_lane_aware.yaml;$SRC/warotrans_navigation/config/nav2_params_fleet.yaml;$SRC/warotrans_navigation/config/nav2_params_rbt001.yaml" \
@@ -111,6 +114,7 @@ case "$ACTION" in
       printf 'BUNDLE=%q\n' "$BUNDLE"; printf 'MOTORS=%q\n' "$MOTORS"; printf 'EKF=%q\n' "$EKF"
       printf 'ROBOT_CODE=%q\n' "$ROBOT_CODE"; printf 'ROS_DOMAIN_ID=%q\n' "$ROS_DOMAIN_ID"; printf 'CAMERA=%q\n' "$CAMERA"
       printf 'MODE=%q\n' "$MODE"; printf 'BROKER=%q\n' "$BROKER_ASKED"; printf 'RECORDER_URL=%q\n' "$RECORDER_URL"
+      printf 'LAB_ENABLED=%q\n' "$LAB_ENABLED"
     } > "$LAST_ENV"
     # Follow the laptop if its address changes mid-session: 3 missed MQTT checks -> resolve again -> stop/start
     # (same environment). The restart runs detached because stop kills this watcher.

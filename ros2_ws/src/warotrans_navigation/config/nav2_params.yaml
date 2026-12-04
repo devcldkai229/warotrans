@@ -136,7 +136,7 @@ controller_server:
       lookahead_time: 0.8
       # In-place turn rate. 0.35 rad/s (≈25 % PWM, open loop) stalled the skid-steer wheels at
       # T-junctions; 0.5 rad/s + firmware min_start_duty / PI loop actually turns the chassis.
-      rotate_to_heading_angular_vel: 0.5
+      rotate_to_heading_angular_vel: 0.65   # 2026-12-04 operator: turns a little stronger (was 0.5)
       transform_tolerance: 0.3
       # 0.40 m/s with a fixed 0.22 m carrot oscillates: scale it with speed (0.8 s ahead, 0.15..0.45 m).
       use_velocity_scaled_lookahead_dist: true
@@ -162,7 +162,7 @@ controller_server:
       # 2026-11-26: 0.5 -> 0.3 (~17 deg): a larger heading error is turned on the spot (both sides opposite), not with
       # an arc tighter than half the wheel separation (pivot on one side, slip).
       rotate_to_heading_min_angle: 0.3
-      max_angular_accel: 0.8       # TUNING
+      max_angular_accel: 1.0       # TUNING  # 2026-12-04: was 0.8
       # Slightly wider latch after enabling rotate-to-heading (in-place spin can leave path briefly)
       max_robot_pose_search_dist: 2.0
       interpolate_curvature_after_goal: false
@@ -176,7 +176,7 @@ controller_server:
       min_lookahead_dist: 0.20
       max_lookahead_dist: 0.45
       lookahead_time: 1.5
-      rotate_to_heading_angular_vel: 0.5
+      rotate_to_heading_angular_vel: 0.65   # 2026-12-04 operator: turns a little stronger (was 0.5)
       transform_tolerance: 0.3
       use_velocity_scaled_lookahead_dist: false
       min_approach_linear_velocity: 0.05
@@ -194,7 +194,7 @@ controller_server:
       curvature_lookahead_dist: 0.25
       # Reverse path yaw already faces travel direction; do not rotate-to-heading on reverse.
       use_rotate_to_heading: false
-      max_angular_accel: 0.8
+      max_angular_accel: 1.0  # 2026-12-04: was 0.8
       max_robot_pose_search_dist: 2.0
       # 2026-11-15: curvature from a fixed 0.25 m point, projected past the goal near the end of the path. With the
       # carrot on the goal a 4.7 cm lateral offset 7 cm before the end gave a curvature of ~19/m: the robot spun
@@ -212,7 +212,7 @@ controller_server:
       min_lookahead_dist: 0.20
       max_lookahead_dist: 0.35
       lookahead_time: 1.5
-      rotate_to_heading_angular_vel: 0.3
+      rotate_to_heading_angular_vel: 0.4   # 2026-12-04 operator: was 0.3
       transform_tolerance: 0.3
       use_velocity_scaled_lookahead_dist: false
       min_approach_linear_velocity: 0.05
@@ -229,7 +229,7 @@ controller_server:
       interpolate_curvature_after_goal: true
       use_rotate_to_heading: true
       rotate_to_heading_min_angle: 0.5
-      max_angular_accel: 0.8
+      max_angular_accel: 1.0  # 2026-12-04: was 0.8
       max_robot_pose_search_dist: 2.0
       allow_reversing: false
 
@@ -241,7 +241,7 @@ controller_server:
       min_lookahead_dist: 0.15
       max_lookahead_dist: 0.30
       lookahead_time: 1.5
-      rotate_to_heading_angular_vel: 0.2
+      rotate_to_heading_angular_vel: 0.3   # 2026-12-04 operator: was 0.2
       transform_tolerance: 0.3
       use_velocity_scaled_lookahead_dist: false
       min_approach_linear_velocity: 0.03
@@ -257,7 +257,7 @@ controller_server:
       curvature_lookahead_dist: 0.25
       use_rotate_to_heading: true
       rotate_to_heading_min_angle: 0.0
-      max_angular_accel: 0.8
+      max_angular_accel: 1.0  # 2026-12-04: was 0.8
       max_robot_pose_search_dist: 2.0
       interpolate_curvature_after_goal: false
       allow_reversing: false
@@ -317,7 +317,7 @@ behavior_server:
     transform_tolerance: 0.3
     simulate_ahead_time: 2.0
     # Spin recovery: 0.1 rad/s min (≈7 % PWM) could never move the skid-steer chassis.
-    max_rotational_vel: 0.6
+    max_rotational_vel: 0.75   # 2026-12-04: was 0.6
     min_rotational_vel: 0.3
     rotational_acc_lim: 0.8
 
@@ -339,10 +339,10 @@ velocity_smoother:
     feedback: "OPEN_LOOP"
     # In the cmd_vel pipeline since 2026-10-16: controller/behaviors -> cmd_vel_nav ->
     # velocity_smoother -> cmd_vel_smoothed -> collision_monitor -> cmd_vel -> esp32_bridge
-    max_velocity: [0.28, 0.0, 0.6]     # 2026-11-29: 0.28 m/s, operator asked RBT-001 a little slower (0.35 on 2026-11-15)
-    min_velocity: [-0.20, 0.0, -0.6]   # reverse bay moves 0.20 m/s
-    max_accel: [0.5, 0.0, 1.2]
-    max_decel: [-0.5, 0.0, -1.2]
+    max_velocity: [0.28, 0.0, 0.75]     # 2026-11-29: 0.28 m/s, operator asked RBT-001 a little slower (0.35 on 2026-11-15)  turn 0.6 -> 0.75 rad/s 2026-12-04
+    min_velocity: [-0.20, 0.0, -0.75]   # reverse bay moves 0.20 m/s
+    max_accel: [0.5, 0.0, 1.5]
+    max_decel: [-0.5, 0.0, -1.5]
     odom_topic: /odom
     odom_duration: 0.1
     deadband_velocity: [0.0, 0.0, 0.0]

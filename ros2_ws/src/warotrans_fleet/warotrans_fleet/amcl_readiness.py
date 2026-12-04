@@ -60,6 +60,10 @@ class AmclReadiness:
         return None
 
     @property
+    def operator_pose(self) -> bool:
+        return self._operator_pose
+
+    @property
     def xy_std(self) -> Optional[float]:
         return self._xy_std
 

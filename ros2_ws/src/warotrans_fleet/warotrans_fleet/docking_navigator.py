@@ -225,6 +225,13 @@ class DockingNavigator:
                 # gateway's arrival check (positionTolerance), not this stage's.
                 poses = [(here[0], here[1], g.yaw),
                          (here[0] + 0.02 * math.cos(g.yaw), here[1] + 0.02 * math.sin(g.yaw), g.yaw)]
+                # The turn is proposed to traffic from the heading it stands at, so the grant covers turning right
+                # here. Lab V030 2026-12-01: an align-only goal 0.23 m from EP-QUEUE-B turned 23 deg on the grant of the
+                # earlier travel plan (which started 8 cm away); its body left that permit and the gate held it for good.
+                try:
+                    self._propose([(here[0], here[1], here[2]), poses[-1]])
+                except Exception as exc:  # noqa: BLE001
+                    self._log(f"[Docking] traffic proposal failed: {type(exc).__name__}: {exc}")
                 self._follow.send_path(run.goal.command_id, run.goal.frame_id, poses, CONTROLLER_ALIGN, run.inner,
                                        callbacks, goal_checker_id=GOAL_CHECKER_ALIGN)
                 return
