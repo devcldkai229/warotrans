@@ -235,6 +235,8 @@ class MoveCommandHandler:
         self._max_traffic_retries = int(max_traffic_retries)
         # Fault Injection Lab (NAV-01): returns a goal to send instead of the real one, or None. None in production.
         self.goal_rewrite: Optional[Callable[[], Optional[tuple[float, float]]]] = None
+        # Cruise speed (cruise_speed_ros.CruiseSpeedRos.on_navigate): told the NAVIGATE's maxSpeedMps before each goal.
+        self.cruise_speed: Optional[Callable[[Optional[float]], None]] = None
         self._obstacle_wait_sec = float(obstacle_wait_sec)
         # Lab 2026-11-26: a robot waiting on another one stood still until the 60 s window ran out (or up to
         # fleet_hold_max_sec). Now it asks Nav2 for a new path every hold_replan_sec while it is held.
@@ -604,6 +606,11 @@ class MoveCommandHandler:
                 self._log.warning(f"[LabGoalDiverted] commandId={move.command_id} goal -> {diverted}")
                 gx, gy = diverted
             move.nav_goal = (gx, gy, t.yaw)
+            if self.cruise_speed is not None:
+                try:
+                    self.cruise_speed(getattr(t, "max_speed", None))
+                except Exception as exc:  # noqa: BLE001 - a speed setting never stops a goal
+                    self._log.warning(f"[CruiseSpeed] commandId={move.command_id} not applied: {exc}")
             goal = NavGoal(command_id=move.command_id, frame_id=t.frame_id, x=gx, y=gy, yaw=t.yaw,
                            position_tolerance=t.position_tolerance,
                            heading_required=self._heading_required(t))

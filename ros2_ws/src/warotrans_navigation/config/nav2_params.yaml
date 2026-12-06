@@ -339,7 +339,9 @@ velocity_smoother:
     feedback: "OPEN_LOOP"
     # In the cmd_vel pipeline since 2026-10-16: controller/behaviors -> cmd_vel_nav ->
     # velocity_smoother -> cmd_vel_smoothed -> collision_monitor -> cmd_vel -> esp32_bridge
-    max_velocity: [0.28, 0.0, 0.75]     # 2026-11-29: 0.28 m/s, operator asked RBT-001 a little slower (0.35 on 2026-11-15)  turn 0.6 -> 0.75 rad/s 2026-12-04
+    # 2026-12-06: linear ceiling 0.40 m/s = the backend's speed setting limit (cruise stays FollowPath.desired_linear_vel 0.28
+    # unless the backend sets another speed, cruise_speed.py); 0.28 on 2026-11-29, 0.35 on 2026-11-15; turn 0.75 rad/s 2026-12-04
+    max_velocity: [0.40, 0.0, 0.75]
     min_velocity: [-0.20, 0.0, -0.75]   # reverse bay moves 0.20 m/s
     max_accel: [0.5, 0.0, 1.5]
     max_decel: [-0.5, 0.0, -1.5]

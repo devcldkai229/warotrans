@@ -143,6 +143,9 @@ class NavigateTarget:
     # queue point); False = only the position counts (shelves, INBOUND, OUTBOUND). None = backend did not say (old
     # backend): the gateway's ignore_goal_yaw setting decides.
     heading_required: Optional[bool] = None
+    # payload.maxSpeedMps (m/s): the cruise speed set for this robot in the backend (at most 0.40). None = the robot's
+    # tuned speed (cruise_speed.py).
+    max_speed: Optional[float] = None
 
 
 def extract_command_id(body: Any) -> Optional[str]:
@@ -277,6 +280,12 @@ def parse_navigate_target(payload: Mapping[str, Any], *, map_frame: str) -> Navi
         if position_tolerance <= 0:
             raise CommandRejected(REASON_INVALID_PAYLOAD, "'payload.positionTolerance' must be > 0")
 
+    max_speed: Optional[float] = None
+    if payload.get("maxSpeedMps") is not None:
+        max_speed = _finite_number(payload, "maxSpeedMps")
+        if max_speed <= 0:
+            raise CommandRejected(REASON_INVALID_PAYLOAD, "'payload.maxSpeedMps' must be > 0")
+
     map_version_code = payload.get("mapVersionCode")
     if map_version_code is not None and not isinstance(map_version_code, str):
         raise CommandRejected(REASON_INVALID_PAYLOAD, "'payload.mapVersionCode' must be a string")
@@ -295,6 +304,7 @@ def parse_navigate_target(payload: Mapping[str, Any], *, map_frame: str) -> Navi
         route=route,
         position_tolerance=position_tolerance,
         heading_required=payload.get("headingRequired") if isinstance(payload.get("headingRequired"), bool) else None,
+        max_speed=max_speed,
     )
 
 

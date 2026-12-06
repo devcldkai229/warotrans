@@ -177,6 +177,12 @@ class RobotGatewayNode(Node):
         # Costmap filter guard (costmap_filter_guard.py): keep-out / speed filter servers left unconfigured or inactive by
         # a hung lifecycle manager are brought up (lab V032 2026-12-02: RBT-002 planned through the keep-out strip).
         self.declare_parameter("costmap_filter_guard_enabled", True)
+        # Cruise speed from the backend's robot settings (NAVIGATE payload.maxSpeedMps), applied to the path follower's
+        # dynamic parameter; capped at cruise_speed_max_mps; none set = the tuned value it started with (cruise_speed.py).
+        self.declare_parameter("cruise_speed_enabled", True)
+        self.declare_parameter("cruise_speed_max_mps", 0.40)
+        self.declare_parameter("cruise_speed_controller_node", "controller_server")
+        self.declare_parameter("cruise_speed_parameter", "FollowPath.desired_linear_vel")
         self.declare_parameter("localization_heal_enabled", True)
         self.declare_parameter("localization_heal_still_sec", 3.0)
         self.declare_parameter("localization_heal_cooldown_sec", 15.0)
@@ -465,6 +471,13 @@ class RobotGatewayNode(Node):
             ignore_goal_yaw=bool(self.get_parameter("ignore_goal_yaw").value),
         )
         self._commands.move.fleet_robot_ahead = self._fleet_robot_ahead
+        if bool(self.get_parameter("cruise_speed_enabled").value):
+            from warotrans_fleet.cruise_speed_ros import CruiseSpeedRos
+
+            self._cruise_speed = CruiseSpeedRos(self, str(self.get_parameter("cruise_speed_controller_node").value),
+                                                str(self.get_parameter("cruise_speed_parameter").value),
+                                                ceiling=self._float_param("cruise_speed_max_mps"))
+            self._commands.move.cruise_speed = self._cruise_speed.on_navigate
         self._register_control_commands()
 
         self._teleop: Optional[TeleopController] = None
