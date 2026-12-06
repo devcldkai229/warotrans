@@ -74,6 +74,95 @@ if PREFIX.strip("/") == "warotrans/v1":
     raise SystemExit("the harness must not use the live topic prefix warotrans/v1 (real robots listen there)")
 
 
+class MqttProxy:
+    """TCP relay between the Host and the broker, to take the Host's link away while the robots keep theirs (the Host's
+    network or AWS IoT Core gone, 2026-12-05). Robots connect to the broker directly.
+
+    cut(mode="blackhole"): bytes stop flowing both ways, sockets stay open (a silent outage: nothing tells the client).
+    cut(mode="close"):     every relayed connection is closed and new ones are refused (the broker gone).
+    restore():             relaying resumes (blackhole: what was held flows on; close: the Host reconnects).
+    """
+
+    def __init__(self, listen_port: int, upstream_port: int = 1883, upstream_host: str = "127.0.0.1") -> None:
+        import socket
+        self.listen_port, self.upstream = listen_port, (upstream_host, upstream_port)
+        self._socket = socket
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind(("127.0.0.1", listen_port))
+        self._srv.listen(16)
+        self._open = threading.Event()
+        self._open.set()
+        self._refuse = False
+        self._pairs: list[tuple[Any, Any]] = []
+        self._lock = threading.Lock()
+        self._stop = False
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self) -> None:
+        while not self._stop:
+            try:
+                client, _ = self._srv.accept()
+            except OSError:
+                return
+            if self._refuse:
+                client.close()
+                continue
+            try:
+                up = self._socket.create_connection(self.upstream, timeout=5)
+                up.settimeout(None)
+            except OSError:
+                client.close()
+                continue
+            with self._lock:
+                self._pairs.append((client, up))
+            threading.Thread(target=self._pump, args=(client, up), daemon=True).start()
+            threading.Thread(target=self._pump, args=(up, client), daemon=True).start()
+
+    def _pump(self, src: Any, dst: Any) -> None:
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                self._open.wait()           # blackhole: hold the bytes until restore()
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for s in (src, dst):
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    def cut(self, mode: str = "blackhole") -> None:
+        self._open.clear()
+        if mode == "close":
+            self._refuse = True
+            with self._lock:
+                pairs, self._pairs = self._pairs, []
+            for a, b in pairs:
+                for s in (a, b):
+                    try:
+                        s.shutdown(self._socket.SHUT_RDWR)
+                        s.close()
+                    except OSError:
+                        pass
+
+    def restore(self) -> None:
+        self._refuse = False
+        self._open.set()
+
+    def close(self) -> None:
+        self._stop = True
+        self.restore()
+        try:
+            self._srv.close()
+        except OSError:
+            pass
+
+
 class Host:
     """The real WaroTrans.Host (current build) in Semantic mode against the test database."""
 

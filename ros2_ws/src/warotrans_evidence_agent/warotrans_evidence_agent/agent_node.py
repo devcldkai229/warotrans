@@ -11,6 +11,8 @@ Inputs
   /scan                          only its liveness: sensor.stale / sensor.recovered events while a run is open
   /lab/faults                    Fault Injection Lab (test robots): clock offset to add to the reported clock
   /traffic/authority_ok + /traffic/last_block_reason   the gate: gate events (change, and every 10 s while closed)
+  /rosout                        robot logs: WARN+ as robot.log events (folded, rate limited) and a black box of the
+                                 last 2 min on a fault (robot.blackbox); also kept 7 days in <spool>/logs/*.jsonl
 Output
   /evidence/recording_control    std_msgs/String JSON to the camera
 
@@ -30,10 +32,16 @@ import time
 from typing import Optional
 
 from .agent_core import AgentCore, CameraProfile
+from .logwatch import DailyLog, LogLine, LogWatch
 from .recorder_api import ApiError, RecorderApi
 from .sampling import GateWatch, SilenceWatch, nav_goal_payload, read_clock_quality
 from .spool import Spool
 from .uploader import Uploader
+
+
+# Gate closures that mean "something is wrong" (not "waiting for traffic"): worth the minutes of logs before them.
+BLACKBOX_GATE_REASONS = {"LINK_DOWN", "AUTHORITY_SILENT", "POSE_UNKNOWN", "OUTSIDE_RESERVATION", "SCAN_STALE",
+                         "NO_SCAN", "STALE_EPOCH", "SAFETY", "ESTOP"}
 
 
 def _boot_id() -> str:
@@ -55,6 +63,7 @@ def main(args=None) -> None:
     from rclpy.node import Node
     from rclpy.qos import QoSProfile, QoSReliabilityPolicy
     from rclpy.time import Time
+    from rcl_interfaces.msg import Log
     from std_msgs.msg import Bool, String
     from tf2_ros import Buffer, TransformListener
 
@@ -129,6 +138,10 @@ def main(args=None) -> None:
             self.create_subscription(String, "/lab/faults", self._on_lab_faults,
                                      QoSProfile(depth=1, reliability=QoSReliabilityPolicy.RELIABLE,
                                                 durability=DurabilityPolicy.TRANSIENT_LOCAL))
+            self._logs = LogWatch()
+            self._daily = DailyLog(os.path.join(spool_dir, "logs"))
+            self.create_subscription(Log, "/rosout", self._on_rosout,
+                                     QoSProfile(depth=200, reliability=QoSReliabilityPolicy.RELIABLE))
             self.create_timer(0.2, self._sample_pose)
             self.create_timer(1.0, self._tick)
             self.create_timer(60.0, self._anchor)
@@ -167,6 +180,23 @@ def main(args=None) -> None:
                 with self._lock:
                     self.core.add_event("camera.error", "CAMERA", "WARNING", status, message=f"Camera: {error[:200]}")
             self._camera_error = error
+
+        def _on_rosout(self, msg) -> None:
+            at = msg.stamp.sec + msg.stamp.nanosec / 1e9 if msg.stamp.sec else time.time()
+            self._emit(self._logs.offer(LogLine(at, int(msg.level), str(msg.name), str(msg.msg))))
+
+        def _blackbox(self, trigger: str) -> None:
+            ev = self._logs.blackbox(trigger, time.time())
+            if ev is not None:
+                self._emit([ev])
+
+        def _emit(self, events: list) -> None:
+            """Robot log events: always to the 7-day file on the robot, to the Recorder while a run is open."""
+            for ev in events:
+                self._daily.write(ev)
+                with self._lock:
+                    self.core.add_event(ev["eventType"], ev["category"], ev["severity"], ev["payload"],
+                                        message=ev["message"])
 
         def _on_scan(self, _msg) -> None:
             back = self._scan_watch.heard(time.monotonic())
@@ -213,6 +243,8 @@ def main(args=None) -> None:
                         self.core.add_event(f"nav2.goal.{names[st.status].lower()}", "NAVIGATION", severity,
                                             payload, message=f"Nav2 goal {names[st.status]}")
                         self.core.on_pose(*self._pose(), force=True)
+                    if st.status == 6:
+                        self._blackbox("Nav2 goal ABORTED")
             if len(self._nav_status) > 200:
                 self._nav_status.clear()
 
@@ -234,6 +266,10 @@ def main(args=None) -> None:
         def _tick(self) -> None:
             stale = self._scan_watch.check(time.monotonic())
             gate = self._gate_watch.sample(self._gate_open, self._gate_reason, time.monotonic())
+            if stale is not None:
+                self._blackbox(f"{stale.get('sensor', 'sensor')} silent")
+            if gate is not None and not gate["open"] and str(gate.get("reason", "")).split(":")[0] in BLACKBOX_GATE_REASONS:
+                self._blackbox(f"gate closed: {gate.get('reason')}")
             with self._lock:
                 if gate is not None:
                     self.core.add_event("gate", "TRAFFIC", "INFO" if gate["open"] else "WARNING", gate,

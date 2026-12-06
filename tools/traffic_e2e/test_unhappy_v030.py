@@ -21,6 +21,7 @@ import time
 
 import pytest
 
+import harness
 import test_flows_v027 as flows
 from test_flows_v027 import api, host, pair  # noqa: F401 - pytest fixtures
 
@@ -95,22 +96,43 @@ def _recovery(api, job_id: str) -> dict | None:
 def _ref(rec: dict) -> dict:
     return {"caseId": rec["id"], "version": rec["version"]}
 
-def _broken_robot_flow(api, job: str, rec: dict, sim, note: str) -> dict:
+
+_SESSIONS: dict = {}
+
+
+def _session(api, role: str, robots: list[str] | None = None):
+    if role not in _SESSIONS:
+        _SESSIONS[role] = harness.role_api(api, role, robots)
+    return _SESSIONS[role]
+
+
+def _staff(api):
+    """Since 2026-12-03 each recovery step has one role: staff the cargo, a technician the failed robot, an
+    administrator only the decisions (the admin session gets 403 on a floor step; the system picks the rescue robot)."""
+    return _session(api, "staff")
+
+
+def _tech(api, pair):
+    return _session(api, "technician", [pair[1].robot_id, pair[2].robot_id])
+
+
+def _broken_robot_flow(api, pair, job: str, rec: dict, sim, note: str) -> dict:
     """The one payload-recovery flow (lab 2026-11-29): the technician confirms the robot cannot move, staff scan the cargo
     off it (STAFF custody) and carry it to a free parking place, where it sets its place (LOCALIZE). Returns the case."""
-    rec = api.call("POST", f"{JOBS}/{job}/recovery/assessment",
-                   {**_ref(rec), "result": "MANUAL_RECOVERY_REQUIRED", "checklist": [{"item": "Motor or driver", "ok": False}],
-                    "note": note})["recovery"]
+    staff, tech = _staff(api), _tech(api, pair)
+    rec = tech.call("POST", f"{JOBS}/{job}/recovery/assessment",
+                    {**_ref(rec), "result": "MANUAL_RECOVERY_REQUIRED", "checklist": [{"item": "Motor or driver", "ok": False}],
+                     "note": note})["recovery"]
     scans = [{"containerId": c["containerId"], "barcode": c["barcode"]} for c in rec["containers"]]
-    rec = api.call("POST", f"{JOBS}/{job}/recovery/unload-confirm",
+    rec = staff.call("POST", f"{JOBS}/{job}/recovery/unload-confirm",
                    {**_ref(rec), "scans": scans, "holder": "STAFF", "note": "e2e: unloaded by hand"})["recovery"]
     assert all(c["holderType"] == "STAFF" for c in rec["containers"]), rec["containers"]
-    sources = api.call("GET", f"{JOBS}/{job}/recovery/endpoint-candidates?for=SOURCE")["items"]
+    sources = tech.call("GET", f"{JOBS}/{job}/recovery/endpoint-candidates?for=SOURCE")["items"]
     print("  carry candidates: " + ", ".join(f"{p['code']}({p['unsuitable'] or 'ok'})" for p in sources))
     park = next(p for p in sources if p["unsuitable"] in (None, "failed_robot_there", "no_path"))
     pose = base.endpoints()[park["code"]]
     sim.x, sim.y, sim.yaw = pose[1], pose[2], pose[3]  # carried there by hand
-    rec = api.call("POST", f"{JOBS}/{job}/recovery/source-carried",
+    rec = tech.call("POST", f"{JOBS}/{job}/recovery/source-carried",
                    {**_ref(rec), "endpointId": park["endpointId"], "note": "e2e: carried by hand"})["recovery"]
     assert rec["phase"] == "SOURCE_SECURED", rec["phase"]
     return rec
@@ -132,6 +154,12 @@ def _settle(api, pair, name: str) -> None:
     for s in (r1, r2):
         _wait(lambda s=s: _robot(api, s.robot_id).get("isOnline"), 60, f"{s.code} online")
         api.call("POST", f"{ROBOTS}/{s.robot_id}/commands/resume", {}, ok=(200, 202, 409))
+        # A robot that failed goes into maintenance once its case is over (2026-12-03): the technician signs it back
+        # into service with the checklist before the next case.
+        if _robot(api, s.robot_id).get("status") == "MAINTENANCE":
+            _tech(api, pair).call("POST", f"{ROBOTS}/{s.robot_id}/maintenance/complete",
+                                  {"sensorsOk": True, "localizationOk": True, "stopTestOk": True, "trafficClear": True, "notes": "e2e"})
+            _wait(lambda s=s: _robot(api, s.robot_id).get("status") == "AVAILABLE", 30, f"{s.code} back in service")
     _cancel_leftovers(api, name)
     flows._free_both_or_explain(api, r1, r2, name)
 
@@ -179,6 +207,12 @@ def _a_shelf(api, pair) -> str:
     ep = base.endpoints()["EP-CHARGE"][0]
     return api.call("POST", "/api/warehouse/storage-locations",
                     {"warehouseId": wh, "endpointId": ep, "code": f"E2E-UNLOAD-{base.RUN}", "name": "E2E unload shelf"})["id"]
+
+
+def _shelf_label(api, pair) -> str:
+    """The label staff scan on the shelf the cargo goes back on (resolve-manually wants the scanned label)."""
+    sid = _a_shelf(api, pair)
+    return base.psql(f"select code from warehouse.storage_locations where id = '{sid}'")[0][0]
 
 
 # ---------------------------------------------------------------------- payload recovery
@@ -257,18 +291,19 @@ def _payload_recovery(api, pair, name: str, moves, *, check_quality: bool, failu
     stopped = _wait(lambda: (st := _job(api, failed_job)["status"]) in ("PAUSED", "RECOVERY_REQUIRED") and st, 120,
                     "the Host to stop the failed robot's Job")
     steps["jobAfterFault"] = stopped
-    first = api.call("POST", f"{JOBS}/{failed_job}/recovery/request", {"reason": f"e2e {name}"})["recovery"]
-    again = api.call("POST", f"{JOBS}/{failed_job}/recovery/request", {"reason": "pressed twice"})["recovery"]
+    staff = _staff(api)
+    first = staff.call("POST", f"{JOBS}/{failed_job}/recovery/request", {"reason": f"e2e {name}"})["recovery"]
+    again = staff.call("POST", f"{JOBS}/{failed_job}/recovery/request", {"reason": "pressed twice"})["recovery"]
     assert first["id"] == again["id"], "one recovery case"
     assert first["fault"]["x"] is not None, f"last known pose recorded: {first['fault']}"
-    rec = api.call("POST", f"{JOBS}/{failed_job}/recovery/claim", _ref(_recovery(api, failed_job)))["recovery"]
+    rec = staff.call("POST", f"{JOBS}/{failed_job}/recovery/claim", _ref(_recovery(api, failed_job)))["recovery"]
     if failure == "OFFLINE":
         # Staff go to the dead robot; it is switched on again where it stands (held, out of service) so it can set its
         # place once carried away.
         r2.reconnect()
         _wait(lambda: _robot(api, r2.robot_id).get("isOnline"), 90, "R2 back online")
         api.call("POST", f"{ROBOTS}/{r2.robot_id}/commands/stop", {"reason": f"e2e {name}: out of service"}, ok=(200, 202, 409))
-    rec = _broken_robot_flow(api, failed_job, rec, r2, f"e2e {name}: robot cannot move")
+    rec = _broken_robot_flow(api, pair, failed_job, rec, r2, f"e2e {name}: robot cannot move")
     steps["custodyAfterUnload"] = sorted({c["holderType"] for c in rec["containers"]})
     steps["carriedTo"] = rec.get("sourceEndpointId")
     assert rec["phase"] == "SOURCE_SECURED", rec["phase"]
@@ -283,19 +318,18 @@ def _payload_recovery(api, pair, name: str, moves, *, check_quality: bool, failu
 
     custody = sorted(c["containerId"] for c in rec["containers"])
     assert custody == sorted(hit["onboard"]), f"only R2's cargo is rescued: {custody} vs {hit['onboard']}"
-    targets = api.call("GET", f"{JOBS}/{failed_job}/recovery/endpoint-candidates?for=TARGET")["items"]
-    target = next(p for p in targets if p["unsuitable"] is None)
-    steps["transferPoint"] = target["code"]
-    rec = api.call("POST", f"{JOBS}/{failed_job}/recovery/assign",
-                   {**_ref(rec), "robotId": r1.robot_id, "endpointId": target["endpointId"]})["recovery"]
+    # The system sends R1 to a transfer point it chose (nobody names the robot or the point).
+    rec = _wait(lambda: (r := _recovery(api, failed_job))["toRobotId"] and r, 300, "the system to send a rescue robot")
+    assert rec["toRobotId"] == r1.robot_id, rec["toRobotId"]
+    steps["transferPoint"] = next((c for c, ep in base.endpoints().items() if ep[0] == rec["recoveryEndpointId"]), rec["recoveryEndpointId"])
     rec = _wait(lambda: (r := _recovery(api, failed_job))["robotArrived"] and r, 400, "R1 at the transfer point")
     scans = [{"containerId": c["containerId"], "barcode": c["barcode"]} for c in rec["containers"]]
-    api.call("POST", f"{JOBS}/{failed_job}/recovery/transfer-confirm", {**_ref(rec), "robotId": r1.robot_id, "scans": scans, "note": "e2e"})
+    staff.call("POST", f"{JOBS}/{failed_job}/recovery/transfer-confirm", {**_ref(rec), "robotId": r1.robot_id, "scans": scans, "note": "e2e"})
     done = _recovery(api, failed_job)
     assert done["status"] == "TRANSFERRED", done["status"]
     assert _robot_of(failed_job) == r1.robot_id
 
-    api.call("POST", f"{JOBS}/{failed_job}/resume", {})
+    staff.call("POST", f"{JOBS}/{failed_job}/resume", {})
     w2 = _watch(api, pair, name + "-after")
     states = w2.run_until(base.terminal, 900, jobs)
     w.stop()
@@ -664,14 +698,19 @@ def test_C16_cancel_while_the_loaded_robot_is_offline_then_it_reconnects(api, pa
     stopped = _job(api, jobs[0])["status"]
     assert stopped in ("RECOVERY_REQUIRED", "PAUSED"), stopped
     if stopped == "RECOVERY_REQUIRED":
-        rec = _recovery(api, jobs[0]) or api.call("POST", f"{JOBS}/{jobs[0]}/recovery/request", {"reason": "e2e C16"})["recovery"]
-        rec = api.call("POST", f"{JOBS}/{jobs[0]}/recovery/claim", _ref(rec))["recovery"]
-        # One flow only (lab 2026-11-29): the robot never goes on by itself; staff take the cargo off by hand.
-        rec = api.call("POST", f"{JOBS}/{jobs[0]}/recovery/assessment",
-                       {**_ref(rec), "result": "MANUAL_RECOVERY_REQUIRED", "checklist": [], "note": "e2e C16"})["recovery"]
+        staff, tech = _staff(api), _tech(api, pair)
+        rec = _recovery(api, jobs[0]) or staff.call("POST", f"{JOBS}/{jobs[0]}/recovery/request", {"reason": "e2e C16"})["recovery"]
+        rec = staff.call("POST", f"{JOBS}/{jobs[0]}/recovery/claim", _ref(rec))["recovery"]
+        # One flow only (lab 2026-11-29): the robot never goes on by itself; staff take the cargo off by hand, after an
+        # administrator decided it goes back to storage (the request was cancelled).
+        rec = tech.call("POST", f"{JOBS}/{jobs[0]}/recovery/assessment",
+                        {**_ref(rec), "result": "MANUAL_RECOVERY_REQUIRED", "checklist": [], "note": "e2e C16"})["recovery"]
+        rec = api.call("POST", f"{JOBS}/{jobs[0]}/recovery/decision",
+                       {**_ref(rec), "decision": "RETURN_TO_STORAGE", "note": "e2e C16"})["recovery"]
         scans = [{"containerId": c["containerId"], "barcode": c["barcode"]} for c in rec["containers"]]
-        api.call("POST", f"{JOBS}/{jobs[0]}/recovery/resolve-manually",
-                 {**_ref(rec), "disposition": "RETURN_TO_STORAGE", "scans": scans, "note": "e2e C16"})
+        staff.call("POST", f"{JOBS}/{jobs[0]}/recovery/resolve-manually",
+                   {**_ref(rec), "disposition": "RETURN_TO_STORAGE", "scans": scans, "locationCode": _shelf_label(api, pair),
+                    "note": "e2e C16"})
     api.call("POST", f"{ROBOTS}/{r2.robot_id}/commands/resume", {}, ok=(200, 202, 409))
     api.call("POST", f"{TR}/{tr}/cancellation/jobs/{jobs[0]}/deliver", {}, ok=(200, 409))
     states = _watch(api, pair, "C16-after").run_until(base.terminal, 600, jobs)
@@ -718,19 +757,20 @@ def test_C10_cancel_during_a_payload_recovery(api, pair, moment):
     w.run_until(lambda s: s[job]["status"] == "RUNNING" and len(_onboard(s[job])) == 2 and _moving(s[job]), 400, jobs)
     api.call("POST", f"{JOBS}/{job}/pause", {"reason": f"e2e {name}: robot fault"})
     api.call("POST", f"{ROBOTS}/{r2.robot_id}/commands/stop", {"reason": f"e2e {name}: robot fault"})
-    rec = api.call("POST", f"{JOBS}/{job}/recovery/request", {"reason": f"e2e {name}"})["recovery"]
-    rec = api.call("POST", f"{JOBS}/{job}/recovery/claim", _ref(rec))["recovery"]
-    rec = _broken_robot_flow(api, job, rec, r2, f"e2e {name}: robot cannot move")
+    staff = _staff(api)
+    rec = staff.call("POST", f"{JOBS}/{job}/recovery/request", {"reason": f"e2e {name}"})["recovery"]
+    rec = staff.call("POST", f"{JOBS}/{job}/recovery/claim", _ref(rec))["recovery"]
+    rec = _broken_robot_flow(api, pair, job, rec, r2, f"e2e {name}: robot cannot move")
     case_id = rec["id"]
 
     if moment == "TH5":
-        target = next(p for p in api.call("GET", f"{JOBS}/{job}/recovery/endpoint-candidates?for=TARGET")["items"] if p["unsuitable"] is None)
-        rec = api.call("POST", f"{JOBS}/{job}/recovery/assign", {**_ref(rec), "robotId": r1.robot_id, "endpointId": target["endpointId"]})["recovery"]
+        # The system sends R1 by itself once the failed robot is out of the way.
         w2 = _watch(api, pair, name + "-rescue")
-        w2.run_until(lambda s: bool(_recovery(api, job)["robotArrived"]), 400, jobs)
+        w2.run_until(lambda s: bool((_recovery(api, job) or {}).get("robotArrived")), 400, jobs)
         rec = _recovery(api, job)
+        assert rec["toRobotId"] == r1.robot_id, rec["toRobotId"]
         scans = [{"containerId": c["containerId"], "barcode": c["barcode"]} for c in rec["containers"]]
-        api.call("POST", f"{JOBS}/{job}/recovery/transfer-confirm", {**_ref(rec), "robotId": r1.robot_id, "scans": scans, "note": "e2e"})
+        staff.call("POST", f"{JOBS}/{job}/recovery/transfer-confirm", {**_ref(rec), "robotId": r1.robot_id, "scans": scans, "note": "e2e"})
         assert _recovery(api, job)["status"] == "TRANSFERRED"
 
     reply = api.call("POST", f"{TR}/{tr}/cancel", {"reason": f"e2e {name}", "reasonCode": "CUSTOMER_CANCELLED"})
@@ -738,16 +778,23 @@ def test_C10_cancel_during_a_payload_recovery(api, pair, moment):
     after = _job(api, job)
     assert after["status"] != "CANCELLED", "a Job whose cargo is not settled is never cancelled outright"
     assert len(_onboard(after)) == 2, "the cargo stays tracked (no box written off)"
-    stale = _try(lambda: api.call("POST", f"{JOBS}/{job}/recovery/claim", {"caseId": case_id, "version": 0}))
+    stale = _try(lambda: staff.call("POST", f"{JOBS}/{job}/recovery/claim", {"caseId": case_id, "version": 0}))
     assert not stale["ok"], "a stale recovery call (old version) changes nothing"
 
     if moment == "TH1":
         rec = _recovery(api, job)
         assert rec is not None and rec["id"] == case_id, "the recovery case is kept while cargo is unsettled"
-        api.call("POST", f"{ROBOTS}/{r2.robot_id}/commands/stop", {"reason": "e2e: held for unload"}, ok=(200, 202, 409))
+        # CA-19: the Administrators decide; no rescue robot goes (or keeps going) for the cancelled cargo.
+        assert rec["exceptionKind"] == "REQUEST_CANCELLED", rec["exceptionKind"]
+        assert rec["toRobotId"] is None, "a rescue robot on its way is called back"
+        time.sleep(8)
+        assert _recovery(api, job)["toRobotId"] is None, "no rescue robot is sent for cancelled cargo"
+        rec = api.call("POST", f"{JOBS}/{job}/recovery/decision",
+                       {**_ref(rec), "decision": "RETURN_TO_STORAGE", "note": "e2e: back to storage"})["recovery"]
         scans = [{"containerId": c["containerId"], "barcode": c["barcode"]} for c in rec["containers"]]
-        api.call("POST", f"{JOBS}/{job}/recovery/resolve-manually",
-                 {**_ref(rec), "disposition": "RETURN_TO_STORAGE", "scans": scans, "note": "e2e: back to storage"})
+        staff.call("POST", f"{JOBS}/{job}/recovery/resolve-manually",
+                   {**_ref(rec), "disposition": "RETURN_TO_STORAGE", "scans": scans, "locationCode": _shelf_label(api, pair),
+                    "note": "e2e: back to storage"})
     else:
         assert base.assignments(job)[-1][0] == r1.robot_id, "the cargo is not handed back to the failed robot"
         api.call("POST", f"{TR}/{tr}/cancellation/jobs/{job}/deliver", {}, ok=(200, 409))

@@ -21,6 +21,7 @@ import uuid
 import pytest
 
 import test_multi_robot_waitpoints_v013 as base
+import harness
 from harness import ROBOT_REPO, Host
 
 SLUG = os.environ.get("WARO_E2E_MAP", "map_one_v027")
@@ -143,6 +144,14 @@ def _zone_at(x: float, y: float) -> dict | None:
     return best[1] if best else None
 
 
+# WARO_E2E_HOST_MQTT_PROXY=<port>: the Host reaches the broker through harness.MqttProxy (test_link_loss.py L3/L4 take
+# the Host's own link away), with a fixed client id and a kept session as on AWS IoT Core (appsettings.Production.json).
+_HOST_LINK_PROXY = (harness.MqttProxy(int(os.environ["WARO_E2E_HOST_MQTT_PROXY"]))
+                    if os.environ.get("WARO_E2E_HOST_MQTT_PROXY") else None)
+_HOST_LINK_ENV = ({"Mqtt__Port": os.environ["WARO_E2E_HOST_MQTT_PROXY"], "Mqtt__ClientIdIncludesProcessId": "false",
+                   "Mqtt__PersistentSession": "true"} if _HOST_LINK_PROXY is not None else {})
+
+
 @pytest.fixture(scope="module")
 def host():
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
@@ -184,9 +193,13 @@ def host():
         "JobPlanning__MaxContainersPerJob": "3",  # as in the lab: M1 = two Jobs of three boxes
         "Lab__Enabled": "true",  # Fault Injection Lab: PR-01 breaks a robot down as on the real robots (lab_controller.py)
         **ZONES_ENV,
+        **_HOST_LINK_ENV,
     })
+    h.mqtt_proxy = _HOST_LINK_PROXY
     h.start()
     yield h
+    if _HOST_LINK_PROXY is not None:
+        _HOST_LINK_PROXY.close()
     for r in base.ROBOTS:
         r.stop()
     h.stop()
