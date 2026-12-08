@@ -1,5 +1,5 @@
 {
-  "note": "MAP-ONE-V032 (2026-12-02): the V030 partition unchanged (same occupancy map); EP-QUALITY-INSPECTION moved to (4.272, 1.317), still inside ZONE-QI. MAP-ONE-V029 zone partition, lab 2026-11-26 (Host Traffic:SemanticResourceModel=Zones). One robot per zone; slots override the yard/bay they sit in. Host-only: not in the bundle fingerprint. 2026-11-28: ZONE-EAST split into EAST-N / EAST-S (the two strips left beside the slots); NORTH/OUTBOUND edge at x=3.82 (RBT-001 at EP-OUTBOUND).",
+  "note": "MAP-ONE-V032 (2026-12-02): the V030 partition unchanged (same occupancy map); EP-QUALITY-INSPECTION moved to (4.272, 1.317), still inside ZONE-QI. MAP-ONE-V029 zone partition, lab 2026-11-26 (Host Traffic:SemanticResourceModel=Zones). One robot per zone; slots override the yard/bay they sit in. Host-only: not in the bundle fingerprint. 2026-11-28: ZONE-EAST split into EAST-N / EAST-S (the two strips left beside the slots); NORTH/OUTBOUND edge at x=3.82 (RBT-001 at EP-OUTBOUND). 2026-12-07 (lab): PARKING-B / CHARGE boundary moved from y=-0.55 to y=-0.45: a robot parked on EP-PARKING-B (front at about -0.56 m) touched ZONE-CHARGE and the other robot, entering EP-PARKING-A from the west, waited for it for 6 minutes.",
   "zones": [
     {
       "code": "ZONE-INBOUND",
@@ -420,11 +420,11 @@
         [
           [
             3.85,
-            -0.55
+            -0.45
           ],
           [
             4.75,
-            -0.55
+            -0.45
           ],
           [
             4.75,
@@ -436,7 +436,7 @@
           ],
           [
             3.85,
-            -0.55
+            -0.45
           ]
         ]
       ],
@@ -460,11 +460,11 @@
           ],
           [
             4.75,
-            -0.55
+            -0.45
           ],
           [
             3.85,
-            -0.55
+            -0.45
           ],
           [
             3.85,
