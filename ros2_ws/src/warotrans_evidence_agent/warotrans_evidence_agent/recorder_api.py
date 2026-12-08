@@ -88,6 +88,35 @@ class RecorderApi:
     def clock_anchors(self, anchors: list[dict]) -> dict:
         return self._call("POST", "/clock-anchors", {"anchors": anchors})
 
+    # ------------------------------------------------------------------ live camera (cloud relay, design §10)
+
+    def live_demand(self) -> dict:
+        """{"wanted": bool, "maxFps": float, "maxFrameBytes": int, "pollSeconds": int}"""
+        return self._call("GET", "/live/demand")
+
+    def live_frame(self, jpeg: bytes, captured_at_utc: str) -> None:
+        """One JPEG; 409 no_viewer means nobody watches any more (stop sending), 429 too fast."""
+        req = urllib.request.Request(f"{self.base}/api/evidence/edge/live/frame", data=jpeg, method="POST")
+        req.add_header("Authorization", self.auth)
+        req.add_header("Content-Type", "image/jpeg")
+        req.add_header("X-Frame-Captured-At", captured_at_utc)
+        try:
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                resp.read()
+                return None
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            try:
+                body = json.loads(raw) if raw else {}
+            except ValueError:
+                body = {}
+            # ProblemDetails: the reason is the title (no_viewer, too_fast).
+            if isinstance(body, dict) and "code" not in body and "title" in body:
+                body["code"] = body["title"]
+            raise ApiError(exc.code, body, "POST /live/frame") from exc
+        except (urllib.error.URLError, OSError) as exc:
+            raise ApiError(0, str(exc), "POST /live/frame") from exc
+
 
 def put_file(grant: dict, path: str, rate_limit_bps: Optional[float] = None, timeout: Optional[float] = None) -> int:
     """PUTs a file to a presigned URL with the granted headers. Optional bandwidth cap in bytes/s (Nav2 keeps the

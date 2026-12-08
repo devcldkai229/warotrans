@@ -23,6 +23,10 @@ FINALIZE_SETTLE_S = 10.0
 #: every few seconds (lab 2026-11-24: ~70 such recordings from earlier days took every upload slot, 2,475 attempts
 #: each, and the Recorder answered 429; no segment of a new trip was ever uploaded).
 ABANDON_S = 30 * 24 * 3600.0
+#: A recording the Recorder still cannot bind (``409 no_run_yet``) or refuses for good this long after it started is an
+#: orphan (a run that never reached the Recorder, another deployment): it is quarantined, kept on disk, never retried,
+#: so it cannot take the upload slots of new trips (design §8.2; 24 h covers an outage of the Host's outbox).
+ORPHAN_AFTER_S = 24 * 3600.0
 
 SEGMENT_FIELDS = ("segment_id", "sequence_number", "start_monotonic_ns", "end_monotonic_ns", "duration_ms",
                   "frame_count", "dropped_frame_count", "duplicated_frame_count", "max_slot_error_ms",
@@ -53,13 +57,14 @@ def backoff(attempts: int, base: float = 5.0, cap: float = 300.0) -> float:
 class Uploader:
     def __init__(self, spool: Spool, api: RecorderApi, logger=None, rate_limit_bps: Optional[float] = 2_000_000,  # bytes/s
                  delete_uploaded: bool = True, put: Callable = put_file, wall_ns: Callable[[], int] = time.time_ns,
-                 settle_s: float = FINALIZE_SETTLE_S) -> None:
+                 settle_s: float = FINALIZE_SETTLE_S, orphan_after_s: float = ORPHAN_AFTER_S) -> None:
         self.spool, self.api, self.log = spool, api, logger
         self.rate_limit_bps = rate_limit_bps
         self.delete_uploaded = delete_uploaded
         self._put = put
         self._wall_ns = wall_ns
         self.settle_s = settle_s
+        self.orphan_after_s = orphan_after_s
         self.last_error = ""
 
     def _warn(self, text: str) -> None:
@@ -110,6 +115,14 @@ class Uploader:
         try:
             res = self.api.start_recording(body)
         except ApiError as exc:
+            age_s = (self._wall_ns() - rec.started_at_ns) / 1e9
+            unbindable = exc.code == "no_run_yet" or (not exc.transient and exc.status not in (401, 403))
+            if unbindable and age_s >= self.orphan_after_s:
+                reason = f"orphan: {exc.code or exc.status} for {age_s / 3600:.1f} h"
+                self.spool.quarantine_recording(rec.key, reason)
+                self._warn(f"evidence: recording {rec.key} quarantined ({reason}); files kept in the spool")
+                return False
+            # 401/403: the credential is wrong or revoked; retrying slowly until an operator fixes it is all that helps.
             self.spool.recording_failed(rec.key, str(exc), backoff(rec.attempts, 5.0, 60.0) if exc.transient else 3600.0)
             if exc.code != "no_run_yet":
                 self._warn(f"evidence: cannot bind recording {rec.key}: {exc}")

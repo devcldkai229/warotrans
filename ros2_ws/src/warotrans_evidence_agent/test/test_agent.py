@@ -102,7 +102,9 @@ def test_segment_intent_is_what_the_recorder_expects(tmp_path):
 
 def test_a_recording_waits_for_its_run_then_registers_uploads_and_finalizes(tmp_path, spool):
     api, puts = FakeApi(), []
-    up = Uploader(spool, api, put=lambda grant, path, bps: puts.append(path), delete_uploaded=False, settle_s=0)
+    # The robot's clock a few minutes after the recording (an hours-old unbound recording would be an orphan).
+    up = Uploader(spool, api, put=lambda grant, path, bps: puts.append(path), delete_uploaded=False, settle_s=0,
+                  wall_ns=lambda: 1_763_348_400 * NS + 300 * NS)
     spool.add_recording("k", 1_763_348_400 * NS, "boot", "step-1", str(tmp_path), PROFILE)
     for i in range(3):
         spool.add_segment(segment(tmp_path, "k", i, 30 * i))

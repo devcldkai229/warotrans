@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS recordings (
     directory TEXT NOT NULL,
     recording_id TEXT,
     run_id TEXT,
-    state TEXT NOT NULL DEFAULT 'RECORDING',   -- RECORDING, ENDED, FINALIZED
+    state TEXT NOT NULL DEFAULT 'RECORDING',   -- RECORDING, ENDED, FINALIZED, QUARANTINED
     profile TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
     next_attempt_at REAL NOT NULL DEFAULT 0,
@@ -114,6 +114,28 @@ class Spool:
         self._q("UPDATE recordings SET attempts=attempts+1, next_attempt_at=?, last_error=? WHERE key=?",
                 (self._clock() + backoff_s, error[:300], key))
 
+    def quarantine_recording(self, key: str, reason: str) -> None:
+        """Stops every retry of a recording that can never be bound or accepted (an orphan of an old run or another
+        deployment). Its files stay on disk for review; nothing is deleted (design §8.2)."""
+        self._q("UPDATE recordings SET state='QUARANTINED', last_error=? WHERE key=?", (reason[:300], key))
+
+    def quarantined(self) -> list[tuple[str, int, str]]:
+        """(key, started_at_ns, reason) of every quarantined recording."""
+        return [(r[0], r[1], r[2] or "") for r in
+                self._q("SELECT key, started_at_ns, last_error FROM recordings WHERE state='QUARANTINED' ORDER BY started_at_ns")]
+
+    def ensure_identity(self, environment: str, generation: str, robot_code: str) -> None:
+        """Binds this spool to one environment, deployment generation and robot. A spool made for another one is refused
+        (old recordings must never be bound to the runs of a new deployment): use its own directory instead."""
+        wanted = {"environment": environment, "generation": generation, "robot_code": robot_code}
+        with self._lock:
+            rows = dict(self._db.execute("SELECT k, v FROM kv WHERE k IN ('environment','generation','robot_code')").fetchall())
+            for k, v in wanted.items():
+                if k in rows and rows[k] != v:
+                    raise ValueError(f"spool belongs to {k}={rows[k]}, not {v}: use a separate spool directory")
+            for k, v in wanted.items():
+                self._db.execute("INSERT OR IGNORE INTO kv(k, v) VALUES (?,?)", (k, v))
+
     def recordings(self, states: tuple[str, ...] = ("RECORDING", "ENDED"), due_only: bool = False) -> list[Recording]:
         marks = ",".join("?" * len(states))
         sql = f"SELECT key, started_at_ns, ended_at_ns, boot_session_id, job_step_id, directory, recording_id, run_id, state, profile, attempts FROM recordings WHERE state IN ({marks})"
@@ -164,7 +186,9 @@ class Spool:
         return [json.loads(r[0]) for r in rows]
 
     def pending_upload_count(self) -> int:
-        return self._q("SELECT COUNT(*) FROM segments WHERE uploaded=0")[0][0]
+        """Segments still owed to the Recorder (a quarantined recording owes nothing any more)."""
+        return self._q("SELECT COUNT(*) FROM segments s JOIN recordings r ON r.key = s.recording_key"
+                       " WHERE s.uploaded=0 AND r.state != 'QUARANTINED'")[0][0]
 
     def uploaded_files(self) -> list[str]:
         """Files of finalized recordings whose segments are all confirmed: the only ones that may be deleted."""

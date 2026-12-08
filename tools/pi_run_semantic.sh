@@ -40,13 +40,47 @@ MODE="${MODE:-lan}"
 export LAB_ENABLED="${LAB_ENABLED:-false}"
 CLOUD_ENV="$HOME/.config/warotrans/cloud.env"
 
+# Camera + agent settings that differ between LAN (development) and cloud (production). Cloud mode overrides them in
+# cloud_camera_profile(); the LAN values are the ones in the YAML files.
+CAMERA_ARGS=()
+AGENT_ARGS=()
+
+# Production camera profile (deployment plan §8.2: a starting point, tuned by the measured upload rate). The camera's
+# HTTP server listens on 127.0.0.1 only: the live view leaves the robot through the agent's outbound relay, never an
+# open port. Overridable from cloud.env (WARO_CAMERA_*), the agent's recording metadata follows the same values.
+cloud_camera_profile() {
+  local w="${WARO_CAMERA_WIDTH:-640}" h="${WARO_CAMERA_HEIGHT:-480}" fps="${WARO_CAMERA_FPS:-8}"
+  local q="${WARO_CAMERA_QUALITY:-70}"
+  CAMERA_ARGS=(-p host:=127.0.0.1 -p width:="$w" -p height:="$h" -p framerate:="$fps" -p quality:="$q")
+  AGENT_ARGS=(-p width:="$w" -p height:="$h" -p framerate:="$fps"
+              -p quota_gb:="${WARO_SPOOL_QUOTA_GB:-2.0}"
+              -p upload_rate_limit_mbytes_per_s:="${WARO_UPLOAD_MBYTES_PER_S:-0.5}"
+              -p environment:="$WARO_ENVIRONMENT" -p deployment_generation:="$WARO_DEPLOYMENT_GENERATION")
+}
+
+# A host the robot must not use in production: loopback, mDNS / internal names, private and link-local addresses.
+is_local_host() {
+  local h="${1,,}"
+  [[ -z "$h" || "$h" == localhost || "$h" == *.local || "$h" == *.lan || "$h" == *.internal ]] && return 0
+  [[ "$h" =~ ^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.) ]] && return 0
+  [[ "$h" == *:* && ( "$h" == ::1 || "$h" == fe80:* || "$h" == fc* || "$h" == fd* ) ]] && return 0
+  return 1
+}
+
+# Secret files must be readable by the owner only (S10).
+require_private() {
+  local f="$1" mode
+  mode=$(stat -c '%a' "$f" 2>/dev/null) || { echo "cannot stat $f"; exit 2; }
+  [[ "$mode" =~ ^[0-7]00$ ]] || { echo "$f is mode $mode: chmod 600 $f"; exit 2; }
+}
+
 start_camera() {
-  # Needs SRC, LOGS, ROBOT_CODE, BUNDLE, RECORDER_URL and the ROS environment.
-  setsid nohup ros2 run warotrans_camera camera_stream --ros-args --params-file "$SRC/warotrans_camera/config/camera_rbt001.yaml" \
-    > "$LOGS/camera_${ROBOT_CODE}.log" 2>&1 < /dev/null &
+  # Needs SRC, LOGS, ROBOT_CODE, BUNDLE, RECORDER_URL and the ROS environment. nice 10: navigation keeps the CPU.
+  setsid nohup nice -n 10 ros2 run warotrans_camera camera_stream --ros-args --params-file "$SRC/warotrans_camera/config/camera_rbt001.yaml" \
+    "${CAMERA_ARGS[@]}" > "$LOGS/camera_${ROBOT_CODE}.log" 2>&1 < /dev/null &
   if [[ -f "$EVIDENCE_ENV" ]]; then
     set -a; source "$EVIDENCE_ENV"; set +a
-    setsid nohup ros2 run warotrans_evidence_agent evidence_agent --ros-args       --params-file "$SRC/warotrans_evidence_agent/config/evidence_agent_rbt001.yaml"       -p recorder_url:="$RECORDER_URL" -p robot_code:="$ROBOT_CODE"       -p map_version_code:="$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['mapCode'])" "$BUNDLE/semantic_manifest.json")"       > "$LOGS/evidence_${ROBOT_CODE}.log" 2>&1 < /dev/null &
+    setsid nohup nice -n 10 ros2 run warotrans_evidence_agent evidence_agent --ros-args       --params-file "$SRC/warotrans_evidence_agent/config/evidence_agent_rbt001.yaml"       -p recorder_url:="$RECORDER_URL" -p robot_code:="$ROBOT_CODE"       -p map_version_code:="$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['mapCode'])" "$BUNDLE/semantic_manifest.json")"       "${AGENT_ARGS[@]}" > "$LOGS/evidence_${ROBOT_CODE}.log" 2>&1 < /dev/null &
   else
     echo "no $EVIDENCE_ENV (WARO_EVIDENCE_TOKEN=...): camera live only, no evidence recording"
   fi
@@ -73,6 +107,22 @@ case "$ACTION" in
           echo "clock not NTP-synchronised (chrony): run tools/install_chrony.sh --cloud and wait"; exit 2
         fi
         BROKER="$WARO_MQTT_HOST"; RECORDER_URL="$WARO_RECORDER_URL"
+        # Production preflight (deployment plan §8.3): no lab faults, no LAN / local endpoints, an explicit
+        # environment + deployment generation (the evidence spool is kept per generation), the map the fleet expects,
+        # and secret files nobody else can read.
+        [[ "$LAB_ENABLED" == "false" ]] || { echo "MODE=cloud refuses LAB_ENABLED=$LAB_ENABLED (lab faults are test-only)"; exit 2; }
+        is_local_host "$WARO_MQTT_HOST" && { echo "MODE=cloud: WARO_MQTT_HOST=$WARO_MQTT_HOST is a local/LAN address"; exit 2; }
+        [[ "$WARO_RECORDER_URL" == https://* ]] || { echo "MODE=cloud: WARO_RECORDER_URL must be https://"; exit 2; }
+        RECORDER_HOST="${WARO_RECORDER_URL#https://}"; RECORDER_HOST="${RECORDER_HOST%%[/:]*}"
+        is_local_host "$RECORDER_HOST" && { echo "MODE=cloud: WARO_RECORDER_URL points at a local/LAN host"; exit 2; }
+        export WARO_ENVIRONMENT="${WARO_ENVIRONMENT:-prod}"
+        [[ "$WARO_ENVIRONMENT" =~ ^[a-z0-9-]{2,16}$ ]] || { echo "WARO_ENVIRONMENT must be a short lowercase name"; exit 2; }
+        [[ "${WARO_DEPLOYMENT_GENERATION:-}" =~ ^[A-Za-z0-9._-]{1,32}$ ]]           || { echo "$CLOUD_ENV must set WARO_DEPLOYMENT_GENERATION (e.g. g1; changes only on an incompatible reset)"; exit 2; }
+        export WARO_DEPLOYMENT_GENERATION
+        [[ -n "${WARO_MAP_CODE:-}" ]] || { echo "$CLOUD_ENV must set WARO_MAP_CODE (the map the fleet runs)"; exit 2; }
+        require_private "$CLOUD_ENV"; require_private "$WARO_MQTT_KEY_FILE"
+        [[ -f "$EVIDENCE_ENV" ]] && require_private "$EVIDENCE_ENV"
+        cloud_camera_profile
         ;;
       lan)
         BROKER=$(BROKER="${BROKER:-auto}" python3 "$HOME/warotrans_tools/broker_discovery.py" resolve --retry-s 30)       || { echo "backend not found (MQTT 1883): start the backend or give BROKER=<ip>"; exit 2; }
@@ -81,6 +131,10 @@ case "$ACTION" in
       *) echo "MODE must be lan or cloud"; exit 2 ;;
     esac
     [[ -f "$BUNDLE/semantic_manifest.json" ]] || { echo "no bundle at $BUNDLE"; exit 2; }
+    if [[ "$MODE" == "cloud" ]]; then
+      BUNDLE_MAP=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['mapCode'])" "$BUNDLE/semantic_manifest.json")
+      [[ "$BUNDLE_MAP" == "$WARO_MAP_CODE" ]]         || { echo "bundle $BUNDLE is map $BUNDLE_MAP, cloud.env expects $WARO_MAP_CODE: give BUNDLE=<that map>"; exit 2; }
+    fi
     if [[ "$(systemctl is-active warotrans-teleop 2>/dev/null)" == "active" ]]; then
       echo "warotrans-teleop is running (owns the ESP32 port, drives /cmd_vel): sudo systemctl stop warotrans-teleop"
       exit 2
@@ -93,7 +147,7 @@ case "$ACTION" in
       false) AMCL_PARAMS="$SRC/warotrans_localization/config/amcl_wheel_only.yaml" ;;
       *) echo "EKF must be true or false"; exit 2 ;;
     esac
-    echo "robot_code=$ROBOT_CODE domain=$ROS_DOMAIN_ID motors_enabled=$MOTORS ekf=$EKF bundle=$BUNDLE mode=$MODE broker=$BROKER lab=$LAB_ENABLED"
+    echo "robot_code=$ROBOT_CODE domain=$ROS_DOMAIN_ID motors_enabled=$MOTORS ekf=$EKF bundle=$BUNDLE mode=$MODE broker=$BROKER lab=$LAB_ENABLED env=${WARO_ENVIRONMENT:-dev} generation=${WARO_DEPLOYMENT_GENERATION:-}"
     setsid nohup ros2 launch warotrans_bringup navigation.launch.py \
       map:="$BUNDLE/map.yaml" lanes_json:="$BUNDLE/lanes.json" \
       extra_params_file:="$SRC/warotrans_navigation/config/nav2_params_lane_aware.yaml;$SRC/warotrans_navigation/config/nav2_params_fleet.yaml;$SRC/warotrans_navigation/config/nav2_params_rbt001.yaml" \
@@ -147,6 +201,11 @@ case "$ACTION" in
     [[ -f "$LAST_ENV" ]] || { echo "no $LAST_ENV: start the stack by hand once"; exit 2; }
     set -a; source "$LAST_ENV"; set +a
     [[ "$CAMERA" == "true" ]] || { echo "the stack was started with CAMERA=false"; exit 2; }
+    if [[ "$MODE" == "cloud" ]]; then
+      set -a; source "$CLOUD_ENV"; set +a
+      export WARO_ENVIRONMENT="${WARO_ENVIRONMENT:-prod}"
+      cloud_camera_profile
+    fi
     pkill -INT -f 'camera_strea[m]|evidence_agen[t]' 2>/dev/null
     sleep 3
     pkill -KILL -f 'camera_strea[m]|evidence_agen[t]' 2>/dev/null

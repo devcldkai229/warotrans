@@ -35,6 +35,7 @@ from .agent_core import AgentCore, CameraProfile
 from .logwatch import DailyLog, LogLine, LogWatch
 from .recorder_api import ApiError, RecorderApi
 from .sampling import GateWatch, SilenceWatch, nav_goal_payload, read_clock_quality
+from .live_relay import LiveRelay, local_snapshot
 from .spool import Spool
 from .uploader import Uploader
 
@@ -87,6 +88,15 @@ def main(args=None) -> None:
             d("width", 1280)
             d("height", 720)
             d("framerate", 15)
+            # Deployment identity (design §8.2): a PROD robot keeps its spool apart from DEV, per deployment generation,
+            # so recordings of one deployment are never bound to the runs of another. Empty environment: the old
+            # single spool (development, and the backlog that predates this).
+            d("environment", os.environ.get("WARO_ENVIRONMENT", ""))
+            d("deployment_generation", os.environ.get("WARO_DEPLOYMENT_GENERATION", "g1"))
+            d("orphan_after_hours", 24.0)
+            # Cloud Live Camera (design §10): outbound JPEG relay while a viewer holds a lease.
+            d("live_enabled", os.environ.get("WARO_LIVE_CAMERA", "true").lower() == "true")
+            d("live_snapshot_url", "http://127.0.0.1:8081/snapshot.jpg")
             g = lambda n: self.get_parameter(n).value  # noqa: E731
 
             token = os.environ.get("WARO_EVIDENCE_TOKEN", "")
@@ -98,7 +108,13 @@ def main(args=None) -> None:
                 self.get_logger().error("evidence: no robot code or token (WARO_EVIDENCE_TOKEN): recording stays local only")
             self.api = RecorderApi(str(g("recorder_url")), code, token)
             spool_dir = os.path.expanduser(str(g("spool_dir")))
+            environment = str(g("environment")).strip()
+            generation = str(g("deployment_generation")).strip() or "g1"
+            if environment:
+                spool_dir = os.path.join(spool_dir, environment, generation)
             self.spool = Spool(os.path.join(spool_dir, "evidence.db"))
+            if environment:
+                self.spool.ensure_identity(environment, generation, code)
             fov = float(g("nominal_fov_degrees"))
             profile = CameraProfile(str(g("camera_id")), str(g("camera_model")), fov if fov > 0 else None,
                                     int(g("width")), int(g("height")), int(g("framerate")))
@@ -110,7 +126,8 @@ def main(args=None) -> None:
                                   map_version=str(g("map_version_code")) or None, logger=self.get_logger())
             self.uploader = Uploader(self.spool, self.api, self.get_logger(),
                                      rate_limit_bps=float(g("upload_rate_limit_mbytes_per_s")) * 1_000_000,
-                                     delete_uploaded=bool(g("delete_uploaded")))
+                                     delete_uploaded=bool(g("delete_uploaded")),
+                                     orphan_after_s=float(g("orphan_after_hours")) * 3600.0)
             self._lock = threading.Lock()  # the core is fed from the executor and the poll thread
             self._map_frame, self._base_frame = str(g("map_frame")), str(g("base_frame"))
             self._v: Optional[float] = None
@@ -150,6 +167,10 @@ def main(args=None) -> None:
             self._stop = threading.Event()
             threading.Thread(target=self._poll_run, name="evidence_run_poll", daemon=True).start()
             threading.Thread(target=self._background, name="evidence_upload", daemon=True).start()
+            if bool(g("live_enabled")) and token and code:
+                snapshot_url = str(g("live_snapshot_url"))
+                self.live = LiveRelay(self.api, lambda: local_snapshot(snapshot_url), self.get_logger())
+                threading.Thread(target=self.live.run, args=(self._stop,), name="evidence_live", daemon=True).start()
             self._anchor()
             self.get_logger().info(f"evidence agent for {code} -> {g('recorder_url')}, spool {spool_dir}")
 
