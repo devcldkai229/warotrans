@@ -20,8 +20,8 @@
   "navRuntime": "nav2_semantic",
   "target": "real_robot",
   "sourceSnapshot": "MAP-ONE-V032",
-  "exportedAt": "2026-12-02T03:34:54.023244+00:00",
-  "semanticMapFingerprint": "f0e55bfce023e96e01e3735381f21da40be1f4b6fba0fdc42f65873ba4dfe58b",
+  "exportedAt": "2026-12-08T09:19:58.124651+00:00",
+  "semanticMapFingerprint": "d74f8f3813532d1d7e4fba50e6144f87a9bfd24b5b033c90e6bbf26e9a404186",
   "plannerId": "warotrans_lane_planner::LaneAwareNavfn",
   "stage": 2,
   "policies": {
