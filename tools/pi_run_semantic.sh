@@ -110,7 +110,9 @@ case "$ACTION" in
         # Production preflight (deployment plan §8.3): no lab faults, no LAN / local endpoints, an explicit
         # environment + deployment generation (the evidence spool is kept per generation), the map the fleet expects,
         # and secret files nobody else can read.
-        [[ "$LAB_ENABLED" == "false" ]] || { echo "MODE=cloud refuses LAB_ENABLED=$LAB_ENABLED (lab faults are test-only)"; exit 2; }
+        # Lab faults in cloud mode only when explicitly allowed as well (owner decision 2026-12-09, defence demo; the
+        # production Host also needs Lab:AllowInProduction).
+        [[ "$LAB_ENABLED" == "false" || "${LAB_ALLOW_CLOUD:-false}" == "true" ]]           || { echo "MODE=cloud refuses LAB_ENABLED=$LAB_ENABLED (set LAB_ALLOW_CLOUD=true too)"; exit 2; }
         is_local_host "$WARO_MQTT_HOST" && { echo "MODE=cloud: WARO_MQTT_HOST=$WARO_MQTT_HOST is a local/LAN address"; exit 2; }
         [[ "$WARO_RECORDER_URL" == https://* ]] || { echo "MODE=cloud: WARO_RECORDER_URL must be https://"; exit 2; }
         RECORDER_HOST="${WARO_RECORDER_URL#https://}"; RECORDER_HOST="${RECORDER_HOST%%[/:]*}"
@@ -168,7 +170,7 @@ case "$ACTION" in
       printf 'BUNDLE=%q\n' "$BUNDLE"; printf 'MOTORS=%q\n' "$MOTORS"; printf 'EKF=%q\n' "$EKF"
       printf 'ROBOT_CODE=%q\n' "$ROBOT_CODE"; printf 'ROS_DOMAIN_ID=%q\n' "$ROS_DOMAIN_ID"; printf 'CAMERA=%q\n' "$CAMERA"
       printf 'MODE=%q\n' "$MODE"; printf 'BROKER=%q\n' "$BROKER_ASKED"; printf 'RECORDER_URL=%q\n' "$RECORDER_URL"
-      printf 'LAB_ENABLED=%q\n' "$LAB_ENABLED"
+      printf 'LAB_ENABLED=%q\n' "$LAB_ENABLED"; printf 'LAB_ALLOW_CLOUD=%q\n' "${LAB_ALLOW_CLOUD:-false}"
     } > "$LAST_ENV"
     # Follow the laptop if its address changes mid-session: 3 missed MQTT checks -> resolve again -> stop/start
     # (same environment). The restart runs detached because stop kills this watcher.
