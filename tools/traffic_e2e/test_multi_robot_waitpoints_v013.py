@@ -30,7 +30,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import PREFIX, ROBOT_REPO, Api, Host, wait_for
+from harness import PREFIX, ROBOT_REPO, TEST_DB, Api, Host, wait_for
 
 # WARO_E2E_SIM_LOG=<file>: the sim robots' gateway log (move handler, traffic client, STOP / CANCEL handling) at INFO,
 # which otherwise goes nowhere (sim 2026-11-30: no robot-side log to tell why a closed NAVIGATE stayed "running").
@@ -98,7 +98,7 @@ def api(host):
 
 
 def psql(sql: str) -> list[list[str]]:
-    out = subprocess.run(["docker", "exec", "warotrans-postgres", "psql", "-U", "warotrans", "-d", "warotrans_test",
+    out = subprocess.run(["docker", "exec", "warotrans-postgres", "psql", "-U", "warotrans", "-d", TEST_DB,
                           "-t", "-A", "-F", "|", "-c", sql], capture_output=True, text=True, check=True)
     return [l.split("|") for l in out.stdout.strip().splitlines() if l]
 

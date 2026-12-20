@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 
@@ -37,7 +38,7 @@ def rows(db: str, table: str, where: str) -> list:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--source-db", default="warotrans")
-    ap.add_argument("--target-db", default="warotrans_test")
+    ap.add_argument("--target-db", default=os.environ.get("WARO_E2E_DB", "warotrans_test"))
     ap.add_argument("--map-code", default="MAP-ONE-V004")
     ap.add_argument("--workflow-code", default="INBOUND")
     ap.add_argument("--workflow-alias", default="",
