@@ -32,6 +32,7 @@ import time
 from typing import Optional
 
 from .agent_core import AgentCore, CameraProfile
+from .load import SAMPLE_S as LOAD_SAMPLE_S, LoadWatch
 from .logwatch import DailyLog, LogLine, LogWatch
 from .recorder_api import ApiError, RecorderApi
 from .sampling import GateWatch, SilenceWatch, nav_goal_payload, read_clock_quality
@@ -44,6 +45,9 @@ from .uploader import Uploader
 BLACKBOX_GATE_REASONS = {"LINK_DOWN", "AUTHORITY_SILENT", "POSE_UNKNOWN", "OUTSIDE_RESERVATION", "SCAN_STALE",
                          "NO_SCAN", "STALE_EPOCH", "SAFETY", "ESTOP"}
 
+# Longest wait between retries of the run poll / upload pass while the Recorder fails or is unreachable.
+BACKOFF_MAX_S = 30.0
+
 
 def _boot_id() -> str:
     try:
@@ -54,6 +58,24 @@ def _boot_id() -> str:
         return str(uuid.uuid4())
 
 
+def _spin(node) -> None:
+    """The event-driven executor: the default one rebuilds its wait set for each of the ~150 messages a second, which is
+    most of this node's CPU (measured: 6.4 % -> 2.6 % for the same traffic). WARO_EVIDENCE_EXECUTOR=default goes back."""
+    import rclpy
+
+    if os.environ.get("WARO_EVIDENCE_EXECUTOR", "events") != "default":
+        try:
+            from rclpy.experimental import EventsExecutor
+        except ImportError:
+            node.get_logger().warning("evidence: this rclpy has no EventsExecutor, using the default one")
+        else:
+            executor = EventsExecutor()
+            executor.add_node(node)
+            executor.spin()
+            return
+    rclpy.spin(node)
+
+
 def main(args=None) -> None:
     import rclpy
     from action_msgs.msg import GoalStatus, GoalStatusArray
@@ -62,6 +84,7 @@ def main(args=None) -> None:
     from sensor_msgs.msg import LaserScan
     from rclpy.executors import ExternalShutdownException
     from rclpy.node import Node
+    from rclpy.serialization import deserialize_message
     from rclpy.qos import QoSProfile, QoSReliabilityPolicy
     from rclpy.time import Time
     from rcl_interfaces.msg import Log
@@ -141,11 +164,14 @@ def main(args=None) -> None:
             self.create_subscription(String, "/fleet/active_command", self._on_command, 10)
             self.create_subscription(String, "/evidence/camera_segments", self._on_segment, reliable)
             self.create_subscription(String, "/evidence/camera_status", self._on_camera_status, 5)
-            self.create_subscription(Odometry, "/odom", self._on_odom, 10)
+            # Raw: 50 messages a second arrive, five are read (with a pose sample).
+            self._odom_type = Odometry
+            self._odom_raw: Optional[bytes] = None
+            self.create_subscription(Odometry, "/odom", self._on_odom, 1, raw=True)
             self.create_subscription(Path, "/plan", self._on_plan, 5)
             self.create_subscription(GoalStatusArray, "/navigate_to_pose/_action/status", self._on_nav_status, 10)
             self._scan_watch = SilenceWatch("lidar", limit_s=5.0)
-            self.create_subscription(LaserScan, "/scan", self._on_scan, qos_profile_sensor_data)
+            self.create_subscription(LaserScan, "/scan", self._on_scan, qos_profile_sensor_data, raw=True)  # only heard
             self._lab_clock_offset_ms = 0.0
             self._gate_watch = GateWatch(10.0)
             self._gate_open: Optional[bool] = None
@@ -156,17 +182,22 @@ def main(args=None) -> None:
                                      QoSProfile(depth=1, reliability=QoSReliabilityPolicy.RELIABLE,
                                                 durability=DurabilityPolicy.TRANSIENT_LOCAL))
             self._logs = LogWatch()
+            self._load = LoadWatch()
             self._daily = DailyLog(os.path.join(spool_dir, "logs"))
             self.create_subscription(Log, "/rosout", self._on_rosout,
                                      QoSProfile(depth=200, reliability=QoSReliabilityPolicy.RELIABLE))
             self.create_timer(0.2, self._sample_pose)
             self.create_timer(1.0, self._tick)
             self.create_timer(60.0, self._anchor)
+            self.create_timer(LOAD_SAMPLE_S, self._sample_load)
             self._goal_status = GoalStatus
             self._time = Time
             self._stop = threading.Event()
             threading.Thread(target=self._poll_run, name="evidence_run_poll", daemon=True).start()
-            threading.Thread(target=self._background, name="evidence_upload", daemon=True).start()
+            # Two threads: a video file stuck in the Wi-Fi must not hold back the path, the events and the registrations.
+            threading.Thread(target=self._repeat, args=(self.uploader.sync, "sync"), name="evidence_sync", daemon=True).start()
+            threading.Thread(target=self._repeat, args=(self.uploader.upload_pass, "upload"), name="evidence_upload",
+                             daemon=True).start()
             if bool(g("live_enabled")) and token and code:
                 snapshot_url = str(g("live_snapshot_url"))
                 self.live = LiveRelay(self.api, lambda: local_snapshot(snapshot_url), self.get_logger())
@@ -217,7 +248,21 @@ def main(args=None) -> None:
                 self._daily.write(ev)
                 with self._lock:
                     self.core.add_event(ev["eventType"], ev["category"], ev["severity"], ev["payload"],
-                                        message=ev["message"])
+                                        message=ev["message"], at=ev.get("at"))
+
+        def _sample_load(self) -> None:
+            change = self._load.sample(time.monotonic())
+            if change is None:
+                return
+            over = change.pop("overload")
+            if over:
+                top = ", ".join(f"{p['process']} {p['cpuPercentOfOneCore']} %" for p in change["top"])
+                message = f"CPU overloaded: {change['cpuPercent']} % busy, load {change.get('load1')} (busiest: {top})"
+            else:
+                message = f"CPU back to normal after {change['lastedS']} s (peak {change['peakPercent']} %)"
+            with self._lock:
+                self.core.add_event("system.overload" if over else "system.load-normal", "SYSTEM",
+                                    "WARNING" if over else "INFO", change, message=message)
 
         def _on_scan(self, _msg) -> None:
             back = self._scan_watch.heard(time.monotonic())
@@ -241,9 +286,14 @@ def main(args=None) -> None:
                 self._lab_clock_offset_ms = offset_ms
                 self._anchor()  # the reported clock moves now, as a stepped clock would
 
-        def _on_odom(self, msg) -> None:
-            self._v = msg.twist.twist.linear.x
-            self._w = msg.twist.twist.angular.z
+        def _on_odom(self, raw: bytes) -> None:
+            self._odom_raw = raw
+
+        def _read_speed(self) -> None:
+            raw, self._odom_raw = self._odom_raw, None
+            if raw is not None:
+                twist = deserialize_message(raw, self._odom_type).twist.twist
+                self._v, self._w = twist.linear.x, twist.angular.z
 
         def _on_plan(self, msg) -> None:
             points = [(p.pose.position.x, p.pose.position.y) for p in msg.poses]
@@ -270,6 +320,7 @@ def main(args=None) -> None:
                 self._nav_status.clear()
 
         def _pose(self) -> tuple:
+            self._read_speed()
             try:
                 t = self.tf.lookup_transform(self._map_frame, self._base_frame, self._time())
             except Exception:  # noqa: BLE001 - no transform: an invalid sample (a gap)
@@ -309,7 +360,8 @@ def main(args=None) -> None:
                 # The same reading as a journal event while a trip runs (investigations read events, not anchors).
                 self.core.add_event("clock.anchor", "SYSTEM", "INFO",
                                     {"offsetMs": quality.offset_ms, "errorBoundMs": quality.error_bound_ms,
-                                     "synchronized": quality.synchronized, "source": quality.source},
+                                     "synchronized": quality.synchronized, "source": quality.source,
+                                     "load": self._load.reading or None},
                                     message=f"robot clock offset {quality.offset_ms} ms ({quality.source})")
 
         # ---------------------------------------------------------------- background
@@ -317,24 +369,38 @@ def main(args=None) -> None:
             """The Recorder's open run every 2 s, on its own thread: an upload pass can take tens of seconds (a 30 s
             segment at the 2 MB/s limit is ~18 s), and a run not seen for RUN_FRESH_S counts as closed, which used to stop
             the recording while the robot stood at a stop (lab 2026-11-21)."""
+            delay = 2.0
             while not self._stop.is_set():
                 try:
                     run = self.api.active_run()
                     with self._lock:
                         self.core.on_active_run(run)
+                    delay = 2.0
                 except ApiError:
-                    pass  # offline: recording follows the gateway's commands, the run binds later
+                    # offline: recording follows the gateway's commands, the run binds later. Keep the 2 s cadence:
+                    # a run not seen for AgentCore.RUN_FRESH_S (10 s) counts as closed, so backing off here would
+                    # stop the recording after a short network blip.
+                    delay = 2.0
                 except Exception as exc:  # noqa: BLE001 - never let the poll thread die
-                    self.get_logger().warning(f"evidence: active-run poll failed: {exc}")
-                self._stop.wait(2.0)
+                    # A malformed answer (e.g. a dead endpoint returning non-JSON): back off, log once.
+                    if delay == 2.0:  # log the first failure of a streak, not every retry
+                        self.get_logger().warning(f"evidence: active-run poll failed: {exc} (backing off)")
+                    delay = min(delay * 2.0, BACKOFF_MAX_S)
+                self._stop.wait(delay)
 
-        def _background(self) -> None:
+        def _repeat(self, work, what: str) -> None:
+            """Backs off (1 s doubling to BACKOFF_MAX_S) while the backend fails: a dead Recorder made both threads
+            retry every 1-2 s for hours and log each failure (RBT-001, 2026-12-14)."""
+            delay = 1.0
             while not self._stop.is_set():
                 try:
-                    self.uploader.pump()
+                    work()
+                    delay = 1.0
                 except Exception as exc:  # noqa: BLE001 - never let the upload thread die
-                    self.get_logger().warning(f"evidence: upload pass failed: {exc}")
-                self._stop.wait(1.0)
+                    if delay == 1.0:
+                        self.get_logger().warning(f"evidence: {what} pass failed: {exc} (backing off)")
+                    delay = min(delay * 2.0, BACKOFF_MAX_S)
+                self._stop.wait(delay)
 
         def destroy_node(self) -> bool:
             self._stop.set()
@@ -346,7 +412,7 @@ def main(args=None) -> None:
     node = None
     try:
         node = EvidenceAgentNode()
-        rclpy.spin(node)
+        _spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

@@ -1,0 +1,25 @@
+# RBT-001 voice module (Ai-Thinker VC-02 kit, USB serial CH340) for NOTIFY: which frame plays each catalog purpose.
+#
+# PROVISIONED 2026-12-15: firmware uni_app_release_update.bin built locally from the user's Unisound SDK
+# (uni_hb_m_solution, demo hb_auto_gpio.c + UART1 receive parser; E:\WaroTrans_firmware\VC02_RBT001_uart_notify_20261215)
+# and flashed with UniOneUpdateTool; each frame was sent from the laptop and the clip was heard by the operator.
+# Clips 105..108 are the English replies of the platform build (they say "containers").
+#
+#   frame:      bytes written to UART1 (kit USB, CH340): A5 FA 00 82 <id> 00 <low byte of sum> FB, the same frames
+#               as the WonderEcho on RBT-002 (id 02 PICKUP, 03 DROPOFF, 04 QUALITY_INSPECTION, 05 JOB_COMPLETED)
+#   durationMs: clip length (mp3 length + ~0.3 s); the robot waits this long before reporting ESTIMATED_COMPLETED
+#
+# Known (2026-12-15, laptop USB): when a clip starts, the kit's USB serial drops for a few seconds (supply dip of
+# the speaker amplifier). The clip still plays; the port comes back by itself. Watch for it on the Pi.
+catalogVersion: "1"
+provider: VC02
+serial:
+  # 2026-12-16: the kit no longer hangs on USB (its amplifier knocked the lidar off the bus): own 5 V buck, kit RX1/TX1
+  # (UART1 of the firmware) wired to Pi GPIO14/15 = UART0 = /dev/ttyAMA0 (console and getty taken off it).
+  port: /dev/ttyAMA0
+  baud: 115200                                              # USER_UART_BAUD_RATE of the flashed firmware
+phrases:
+  PICKUP:             {frame: [0xA5, 0xFA, 0x00, 0x82, 0x02, 0x00, 0x23, 0xFB], durationMs: 6600}  # spoken: "... Please load the containers onto the robot."
+  DROPOFF:            {frame: [0xA5, 0xFA, 0x00, 0x82, 0x03, 0x00, 0x24, 0xFB], durationMs: 6700}  # spoken: "... Please unload the containers from the robot."
+  QUALITY_INSPECTION: {frame: [0xA5, 0xFA, 0x00, 0x82, 0x04, 0x00, 0x25, 0xFB], durationMs: 4000}  # "I have arrived at the quality inspection point."
+  JOB_COMPLETED:      {frame: [0xA5, 0xFA, 0x00, 0x82, 0x05, 0x00, 0x26, 0xFB], durationMs: 2500}  # "I have completed the job."

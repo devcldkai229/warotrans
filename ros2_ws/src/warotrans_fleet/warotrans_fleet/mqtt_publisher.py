@@ -56,6 +56,7 @@ class ReconnectingMqttPublisher:
         reconnect_backoff_sec: float = 1.0,
         max_backoff_sec: float = 10.0,
         queue_size: int = 200,
+        cut_passthrough_topic: Optional[str] = None,
     ) -> None:
         self._host = host
         self._port = port
@@ -76,12 +77,14 @@ class ReconnectingMqttPublisher:
         self._thread: Optional[threading.Thread] = None
         self._connected = threading.Event()
         self._client: Optional[MqttClientLike] = None
-        # Fault Injection Lab (IOT-01): off the broker until this time.monotonic() value.
+        # Fault Injection Lab (IOT-01): the robot has no network until this time.monotonic() value.
         self._cut_until = 0.0
+        # The only topic still heard during a cut: the Lab's own, or "Repair" could never reach the robot.
+        self._cut_passthrough_topic = cut_passthrough_topic
 
     @property
     def is_connected(self) -> bool:
-        return self._connected.is_set()
+        return self._connected.is_set() and not self._is_cut()
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -101,7 +104,11 @@ class ReconnectingMqttPublisher:
         self._thread = None
 
     def cut_until(self, monotonic_deadline: float) -> None:
-        """Lab only: drop the connection now and stay off the broker until the deadline (then reconnect)."""
+        """Lab only: no network from now until the deadline (0 = the network is back now), then a real reconnect.
+
+        For the robot and the backend it is an outage: nothing goes out, nothing comes in, ``is_connected`` is False. The
+        socket itself stays open for ``cut_passthrough_topic``, so the Lab can end the cut early.
+        """
         self._cut_until = float(monotonic_deadline)
 
     def _is_cut(self) -> bool:
@@ -119,7 +126,7 @@ class ReconnectingMqttPublisher:
     def _run(self) -> None:
         backoff = self._reconnect_backoff_sec
         while not self._stop.is_set():
-            if self._is_cut():
+            if self._is_cut() and self._cut_passthrough_topic is None:
                 self._stop.wait(0.5)
                 continue
             try:
@@ -147,6 +154,8 @@ class ReconnectingMqttPublisher:
                 def _on_message(_c, _u, msg):
                     if self._on_message is None:
                         return
+                    if self._is_cut() and msg.topic != self._cut_passthrough_topic:
+                        return  # lost, as on a robot without network
                     try:
                         body = json.loads(msg.payload.decode("utf-8"))
                     except Exception:  # noqa: BLE001
@@ -184,6 +193,7 @@ class ReconnectingMqttPublisher:
                 self._teardown_client()
 
     def _drain_loop(self, client: MqttClientLike) -> None:
+        was_cut = False
         while not self._stop.is_set():
             # Prefer our on_connect/on_disconnect latch. paho Client.is_connected() can
             # return False under CallbackAPIVersion.VERSION2 even after a successful
@@ -192,7 +202,15 @@ class ReconnectingMqttPublisher:
             if not self._connected.is_set():
                 raise ConnectionError("MQTT connection lost")
             if self._is_cut():
-                raise ConnectionError("MQTT link cut by the Fault Injection Lab")
+                if self._cut_passthrough_topic is None:
+                    raise ConnectionError("MQTT link cut by the Fault Injection Lab")
+                was_cut = True
+                self._stop.wait(0.2)
+                continue
+            if was_cut:
+                # Back on the network as after a real outage: a new session, every topic subscribed again (the retained
+                # traffic epoch comes with it), and the gateway sees the link go down and up.
+                raise ConnectionError("Fault Injection Lab cut over: reconnecting")
             try:
                 item = self._queue.get(timeout=0.2)
             except queue.Empty:

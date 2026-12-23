@@ -10,10 +10,18 @@ does not cut a configured speed. The ROS side (cruise_speed_ros.py) sets the par
 
 from __future__ import annotations
 
-from typing import Callable, Optional
+from typing import Callable, Mapping, Optional
 
 SAME = 1e-3
 CEILING_MPS = 0.40
+
+
+def capped_speeds(tuned: Mapping[str, float], cruise: float) -> dict[str, float]:
+    """The docking controllers (reverse out of a bay, straight run in, final align) keep their own slower tuned speed
+    but never drive faster than the cruise speed set for the robot: min(own tuned, cruise). Operator 2026-12-16: the
+    speed set on the web must hold on every stage, now that endpoints with a heading make the robot dock more often
+    (FollowPathReverse ran at 0.20 m/s with the robot set to 0.10)."""
+    return {name: min(float(value), float(cruise)) for name, value in tuned.items() if value > 0}
 
 
 class CruiseSpeed:

@@ -28,7 +28,7 @@ ROBOTS = {
     "RBT-001": ("warotrans.local", "/home/waro/ros2_ws/src", ROOT / "warotrans" / "ros2_ws" / "src"),
     "RBT-002": ("warotrans-rbt002.local", "/home/waro/warotrans_rbt2_ws/src", ROOT / "warotrans-rbt2" / "ros2_ws" / "src"),
 }
-MAP_BUNDLE = os.environ.get("WARO_MAP_BUNDLE", "map_one_v032")
+MAP_BUNDLE = os.environ.get("WARO_MAP_BUNDLE", "map_one_v039")
 TEXT = {".py", ".json", ".yaml", ".yml", ".sh", ".xml", ".txt", ".cfg"}
 
 

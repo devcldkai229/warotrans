@@ -36,6 +36,7 @@ from warotrans_fleet.command_stack import build_command_stack
 from warotrans_fleet.confirm_button import ButtonEdgeDetector, LgpioButtonInput
 from warotrans_fleet.drive_assist import Footprint, Gaps, corridor_gaps, scan_to_base_points
 from warotrans_fleet.interaction_contract import (
+    HANDOVER_STOP_CAPABILITY,
     InteractionContractError,
     parse_interaction_request,
     parse_interaction_result,
@@ -183,6 +184,11 @@ class RobotGatewayNode(Node):
         self.declare_parameter("cruise_speed_max_mps", 0.40)
         self.declare_parameter("cruise_speed_controller_node", "controller_server")
         self.declare_parameter("cruise_speed_parameter", "FollowPath.desired_linear_vel")
+        # Docking controllers capped by the cruise speed (min of their own tuned speed and the robot's speed setting);
+        # comma separated, "" = only the cruise parameter. Operator 2026-12-16: the web speed must hold on every stage.
+        self.declare_parameter(
+            "cruise_speed_capped_parameters",
+            "FollowPathReverse.desired_linear_vel,FollowPathDock.desired_linear_vel,FollowPathAlign.desired_linear_vel")
         self.declare_parameter("localization_heal_enabled", True)
         self.declare_parameter("localization_heal_still_sec", 3.0)
         self.declare_parameter("localization_heal_cooldown_sec", 15.0)
@@ -206,6 +212,17 @@ class RobotGatewayNode(Node):
         self.declare_parameter("system_reboot_cmd", "sudo -n /usr/sbin/reboot")
         self.declare_parameter("system_shutdown_cmd", "sudo -n /usr/sbin/poweroff")
         self.declare_parameter("system_action_log", "~/wt_logs/system_actions.log")
+        # NOTIFY voice announcements (voice_announcement.py). "" = no module: every NOTIFY answers VOICE_UNAVAILABLE
+        # (the Host skips the step with a warning). "wonder_echo" = Hiwonder WonderEcho on I2C,
+        # "wonder_echo_serial" = the same module through its USB-C serial port (needs a firmware that takes play
+        # commands on that UART; port + baud in the manifest), "vc02_serial" = Ai-Thinker VC-02 kit on its USB
+        # serial (RBT-001), "mock" = log only.
+        # voice_manifest: per-robot file mapping each purpose to its provisioned clip; "pkg:<package>/<path>" is
+        # resolved in that package's share directory. Null entries = not provisioned (that purpose is unavailable).
+        self.declare_parameter("voice_provider", "")
+        self.declare_parameter("voice_manifest", "")
+        self.declare_parameter("voice_receipts_file", "~/.local/state/warotrans/voice_receipts.json")
+        self.declare_parameter("voice_io_timeout_sec", 2.0)
         self.declare_parameter("mapping_preview_period_sec", 1.0)
         self.declare_parameter("mapping_map_every_sec", 2.0)
         # MOVE command
@@ -248,6 +265,22 @@ class RobotGatewayNode(Node):
         self.declare_parameter("human_confirm_debounce_ms", 50)
         self.declare_parameter("human_confirm_min_interval_ms", 300)
         self.declare_parameter("human_confirm_resend_sec", 5.0)
+        # Signal tower (signal_light.py, operator 2026-12-15): GREEN solid driving / slow blink idle and ready; YELLOW
+        # solid slowing, waiting for a zone or paused / slow blink waiting for a person; RED solid fault or blocked /
+        # fast blink emergency stop or drive fault. BCM pin numbers on gpiochip 4 (Pi 5); -1 = no lamp.
+        self.declare_parameter("signal_light_enabled", False)
+        self.declare_parameter("signal_light_gpiochip", 4)
+        self.declare_parameter("signal_light_green_pin", -1)
+        self.declare_parameter("signal_light_yellow_pin", -1)
+        self.declare_parameter("signal_light_red_pin", -1)
+        self.declare_parameter("signal_light_active_high", True)
+        self.declare_parameter("signal_light_slow_below_mps", 0.15)
+        self.declare_parameter("signal_light_hz", 10.0)
+        # Driving yet not moving (and no traffic reason) this long = blocked abnormally (RED).
+        self.declare_parameter("signal_light_stuck_after_sec", 10.0)
+        # GPIO poll rate of the confirm button. 100 Hz cost ~10 % of a Pi 5 core in this single-threaded Python node
+        # (RBT-001, 2026-12-14); 40 Hz (25 ms) still confirms any press held >= debounce_ms + 2 polls (~100 ms).
+        self.declare_parameter("human_confirm_poll_hz", 40.0)
         # Route-grant enforcement (traffic coordinator). Off by default; enabled when
         # route_enforcement:=true OR route_graph path is non-empty.
         self.declare_parameter("route_enforcement", False)
@@ -288,6 +321,10 @@ class RobotGatewayNode(Node):
         from warotrans_fleet.control_command_handlers import MotionHold
 
         self._motion_hold = MotionHold()
+        # MANUAL_RESCUE (manual_rescue.py): a person drives the robot out of a deadlock; teleop + gate open meanwhile.
+        from warotrans_fleet.manual_rescue import ManualRescue
+
+        self._manual_rescue = ManualRescue()
         self._base_frame = self._str_param("base_frame")
         self._max_transform_age = self._float_param("max_transform_age_sec")
         simulated_battery = self._float_param("simulated_battery_percent")
@@ -416,6 +453,7 @@ class RobotGatewayNode(Node):
             ),
             subscribe_topic=subscribe_topics,
             on_message=self._on_mqtt_message,
+            cut_passthrough_topic=self.topic("lab") if self._lab_enabled else None,
         )
 
         self._setup_fleet_obstacles()
@@ -463,6 +501,7 @@ class RobotGatewayNode(Node):
             arrival_pose=self._traffic_pose,
             arrival_settle_sec=1.0,
             motion_hold_active=lambda: self._motion_hold.held,
+            manual_rescue_active=lambda: self._rescue_drivable(),
             localization_refresh=self._request_amcl_nomotion_update,
             arrival_refine_xy_m=self._float_param("arrival_refine_xy_m"),
             arrival_refine_yaw_rad=self._float_param("arrival_refine_yaw_rad"),
@@ -476,7 +515,10 @@ class RobotGatewayNode(Node):
 
             self._cruise_speed = CruiseSpeedRos(self, str(self.get_parameter("cruise_speed_controller_node").value),
                                                 str(self.get_parameter("cruise_speed_parameter").value),
-                                                ceiling=self._float_param("cruise_speed_max_mps"))
+                                                ceiling=self._float_param("cruise_speed_max_mps"),
+                                                capped=[name.strip() for name in str(
+                                                    self.get_parameter("cruise_speed_capped_parameters").value).split(",")
+                                                    if name.strip()])
             self._commands.move.cruise_speed = self._cruise_speed.on_navigate
         self._register_control_commands()
 
@@ -488,8 +530,9 @@ class RobotGatewayNode(Node):
                 half_width=self._float_param("assist_half_width"),
             )
             self._scan_max_age = self._float_param("assist_max_scan_age_sec")
+            self._scan_latest: Optional[tuple[LaserScan, float]] = None
             self._gaps: Optional[Gaps] = None
-            self._gaps_at = 0.0
+            self._gaps_scan: Optional[LaserScan] = None  # the scan self._gaps was worked out from
             self._laser_mount: dict[str, tuple[float, float, float]] = {}
             self.create_subscription(LaserScan, self._str_param("assist_scan_topic"), self._on_scan, qos_profile_sensor_data)
             self._teleop = TeleopController(
@@ -534,9 +577,9 @@ class RobotGatewayNode(Node):
                     self.get_parameter("human_confirm_min_interval_ms").get_parameter_value().integer_value
                 ),
             )
-            self.create_timer(0.01, self._on_button_timer)
+            poll_hz = min(200.0, max(20.0, self._float_param("human_confirm_poll_hz")))
             self.get_logger().info(
-                f"HUMAN_CONFIRM_BUTTON enabled BCM={self._human_confirm_pin} "
+                f"HUMAN_CONFIRM_BUTTON enabled BCM={self._human_confirm_pin} poll={poll_hz:.0f} Hz "
                 f"(available={self._button_input.available})"
             )
         else:
@@ -545,7 +588,11 @@ class RobotGatewayNode(Node):
         # Inbox: MQTT thread → executor thread (commands, teleop, interaction, in arrival order).
         self._inbox: "queue.SimpleQueue[tuple[str, dict[str, Any]]]" = queue.SimpleQueue()
         self._inbox_signal = self.create_guard_condition(self._drain_inbox)
-        self.create_timer(1.0 / tick_hz, self._commands.router.tick)
+        if self._button_input is not None and self._button_input.available:
+            threading.Thread(
+                target=self._poll_button, args=(1.0 / poll_hz,), name="human_confirm_button", daemon=True
+            ).start()
+        self.create_timer(1.0 / tick_hz, self._on_command_tick)
 
         # Local observers (the evidence agent records while a backend command runs) learn what runs right now.
         from std_msgs.msg import String as _String
@@ -913,10 +960,24 @@ class RobotGatewayNode(Node):
             StopCommandHandler(self._motion_hold, self._commands.move.halt, self._on_motion_hold_changed, self.get_logger())
         )
         router.register(ResumeCommandHandler(self._motion_hold, self._on_motion_hold_changed, self.get_logger()))
+        from warotrans_fleet.manual_rescue import ManualRescueCommandHandler
+
+        router.register(
+            ManualRescueCommandHandler(
+                self._manual_rescue, self._commands.move.halt, self._on_manual_rescue_changed, self.get_logger()
+            )
+        )
+        if self._enable_authority_gate:
+            # The gate needs a fresh authority_ok (max age ~0.3 s) to pass manual drive during a rescue or while
+            # mapping; wall clock, because a sim-time timer falls behind that under a slow Gazebo. One timer for both:
+            # every wake-up of the Python executor costs more than the work done in it.
+            from rclpy.clock import Clock, ClockType
+
+            self.create_timer(0.05, self._manual_drive_gate_tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
         router.register(
             LocalizeCommandHandler(
                 self._publish_initial_pose,
-                busy=lambda: self._motion_busy() or self._mapping_active(),
+                busy=lambda: self._motion_busy() or self._mapping_active() or self._rescue_drivable(),
                 log=self.get_logger(),
                 map_frame=self._map_frame,
             )
@@ -936,6 +997,8 @@ class RobotGatewayNode(Node):
             except Exception as exc:  # noqa: BLE001 - never block the gateway start over it
                 self.get_logger().warning(f"[CostmapFilterGuard] not started: {type(exc).__name__}: {exc}")
         self._register_system_actions(router)
+        self._register_notify(router)
+        self._setup_signal_light()
         if self._semantic_client is not None:
             self._register_step_back(router)
 
@@ -968,7 +1031,7 @@ class RobotGatewayNode(Node):
 
         self._step_back = StepBackCommandHandler(
             held=lambda: self._motion_hold.held,
-            busy=lambda: self._motion_busy() or self._mapping_active(),
+            busy=lambda: self._motion_busy() or self._mapping_active() or self._rescue_drivable(),
             pose=self._traffic_pose,
             propose=propose,
             grant_ready=grant_ready,
@@ -1077,6 +1140,115 @@ class RobotGatewayNode(Node):
         router.register(handler)
         self._system_actions = handler
         self.get_logger().info(f"SYSTEM_ACTION ready: {handler.announced}")
+
+    def _setup_signal_light(self) -> None:
+        from warotrans_fleet.signal_light import HostHint
+
+        # Kept even without a tower: an INDICATOR from the Host is then simply not shown.
+        self._host_hint = HostHint(time.monotonic)
+        self._signal_tower = None
+        if not bool(self.get_parameter("signal_light_enabled").get_parameter_value().bool_value):
+            return
+        from warotrans_fleet.signal_light import (
+            GREEN, RED, YELLOW, LgpioSignalTower, LightInputs, SignalLightController, SignalLightLogic,
+        )
+        from warotrans_fleet.control_command_handlers import MODE_PAUSE, MODE_STOP
+
+        def _int(name: str) -> int:
+            return int(self.get_parameter(name).get_parameter_value().integer_value)
+
+        tower = LgpioSignalTower(
+            gpiochip=_int("signal_light_gpiochip"),
+            pins={GREEN: _int("signal_light_green_pin"), YELLOW: _int("signal_light_yellow_pin"),
+                  RED: _int("signal_light_red_pin")},
+            active_high=bool(self.get_parameter("signal_light_active_high").get_parameter_value().bool_value),
+            log=self.get_logger(),
+        )
+        if not tower.available:
+            return
+        self._signal_tower = tower
+
+        def _inputs() -> LightInputs:
+            client = self._semantic_client
+            held = client is not None and client.held_for_traffic()
+            traffic_fault = held and str(client.last_block_reason or "").startswith(client.FAULT_BLOCK_PREFIXES)
+            hold_mode = self._motion_hold.mode
+            return LightInputs(
+                driving=self._motion_busy(),
+                speed_mps=self._lin_vel,
+                turn_radps=self._ang_vel,
+                waiting_for_robot=client is not None and client.waiting_behind_traffic(),
+                traffic_fault=traffic_fault,
+                waiting_for_person=self._interaction.interaction_armed,
+                host_hint=self._host_hint.state,
+                emergency_stop=hold_mode == MODE_STOP,
+                paused=hold_mode == MODE_PAUSE,
+                serious_fault=self._lab_broken_down(),
+                localized=self._last_localization == "LOCALIZED",
+                mapping=self._mapping_active(),
+                link_up=bool(self.mqtt.is_connected),
+                nav_failed=self._navigation_status() == nav_state.FAILED,
+            )
+
+        controller = SignalLightController(
+            SignalLightLogic(slow_below_mps=self._float_param("signal_light_slow_below_mps"),
+                             stuck_after_sec=self._float_param("signal_light_stuck_after_sec")),
+            tower, _inputs, time.monotonic)
+
+        def _tick() -> None:
+            try:
+                controller.tick()
+            except Exception as exc:  # noqa: BLE001 - an indicator must never break the gateway
+                self.get_logger().warning(f"[SignalLight] {type(exc).__name__}: {exc}")
+
+        hz = min(20.0, max(1.0, self._float_param("signal_light_hz")))
+        self.create_timer(1.0 / hz, _tick)
+
+    def _register_notify(self, router) -> None:
+        """NOTIFY is always answered (an old/unprovisioned robot says VOICE_UNAVAILABLE, never UNSUPPORTED)."""
+        from warotrans_fleet.notify_command_handler import NotifyCommandHandler
+        from warotrans_fleet.voice_announcement import ReceiptStore, VoicePlayer, load_manifest
+        from warotrans_fleet.voice_drivers import (
+            PROVIDER_VC02, MockVoiceDriver, SerialVoiceDriver, WonderEchoI2cDriver,
+        )
+
+        provider = self._str_param("voice_provider").strip().lower()
+        manifest = None
+        driver = None
+        if provider:
+            try:
+                manifest = load_manifest(_resolve_pkg_path(self._str_param("voice_manifest")))
+                if provider == "wonder_echo":
+                    driver = WonderEchoI2cDriver(
+                        bus=manifest.i2c_bus, address=manifest.i2c_address, register=manifest.i2c_register)
+                elif provider == "wonder_echo_serial":
+                    if manifest.serial_port and manifest.serial_baud > 0:
+                        driver = SerialVoiceDriver(port=manifest.serial_port, baud=manifest.serial_baud)
+                    else:
+                        self.get_logger().info("[Notify] serial port/baud not set in the manifest: voice off")
+                elif provider == "vc02_serial":
+                    if manifest.serial_port and manifest.serial_baud > 0:
+                        driver = SerialVoiceDriver(
+                            port=manifest.serial_port, baud=manifest.serial_baud, provider=PROVIDER_VC02)
+                    else:
+                        self.get_logger().info("[Notify] serial port/baud not set in the manifest: voice off")
+                elif provider == "mock":
+                    driver = MockVoiceDriver()
+                else:
+                    self.get_logger().warning(f"[Notify] unknown voice_provider {provider!r}: voice disabled")
+            except Exception as exc:  # noqa: BLE001 - a bad manifest disables voice, never the gateway
+                self.get_logger().error(f"[Notify] voice disabled: {type(exc).__name__}: {exc}")
+                manifest, driver = None, None
+        player = VoicePlayer(
+            driver,
+            manifest,
+            ReceiptStore(self._str_param("voice_receipts_file")),
+            io_timeout_sec=self._float_param("voice_io_timeout_sec"),
+        )
+        router.register(NotifyCommandHandler(player, busy=self._motion_busy, log=self.get_logger()))
+        provisioned = manifest.provisioned if manifest is not None and driver is not None else []
+        self.get_logger().info(
+            f"NOTIFY ready: provider={player.provider} provisioned={provisioned or 'none (answers VOICE_UNAVAILABLE)'}")
 
     def _register_auto_localize(self, router) -> None:
         from warotrans_fleet.auto_localize import AutoLocalizeCommandHandler
@@ -1267,12 +1439,6 @@ class RobotGatewayNode(Node):
         )
         router.register(StartMappingHandler(self._mapping, busy=self._mapping_start_busy))
         router.register(StopMappingHandler(self._mapping))
-        if self._enable_authority_gate:
-            # The gate needs a fresh authority_ok (max age ~0.3 s, wall clock) to pass manual drive while mapping;
-            # a sim-time timer falls behind that under a slow Gazebo.
-            from rclpy.clock import Clock, ClockType
-
-            self.create_timer(0.05, self._mapping_gate_tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
         self.get_logger().info(
             f"MAPPING ready: map_topic={self._str_param('mapping_map_topic')} "
             f"localization_manager={self._str_param('mapping_localization_manager') or '-'} sim_time={use_sim_time}"
@@ -1296,6 +1462,36 @@ class RobotGatewayNode(Node):
         auto = getattr(self, "_auto_localize_handler", None)
         return self._motion_busy() or (auto is not None and auto.running)
 
+    def _rescue_drivable(self) -> bool:
+        rescue = getattr(self, "_manual_rescue", None)
+        return rescue is not None and rescue.active
+
+    def _manual_drive_gate_tick(self) -> None:
+        self._manual_rescue_tick()
+        self._mapping_gate_tick()
+
+    def _manual_rescue_tick(self) -> None:
+        rescue = getattr(self, "_manual_rescue", None)
+        if rescue is None:
+            return
+        if rescue.expired:
+            # Never ended by the backend: the robot ends it by itself, back under traffic control.
+            rescue.stop()
+            self.get_logger().warning("[ManualRescue] OFF (maxSeconds reached without MANUAL_RESCUE off)")
+            self._on_manual_rescue_changed(False)
+        elif rescue.active:
+            self._publish_authority_ok(True)
+
+    def _on_manual_rescue_changed(self, active: bool) -> None:
+        if active:
+            if self._enable_authority_gate:
+                self._publish_authority_ok(True)
+            return
+        if self._teleop is not None:
+            self._teleop.stop()
+        if self._enable_authority_gate:
+            self._publish_authority_ok(False)
+
     def _mapping_gate_tick(self) -> None:
         if self._mapping_drivable():
             self._publish_authority_ok(True)
@@ -1312,7 +1508,10 @@ class RobotGatewayNode(Node):
 
     def _handle_teleop(self, body: dict) -> None:
         assert self._teleop is not None
-        if self._teleop_enabled:
+        if self._rescue_drivable():
+            # Manual rescue (out of a deadlock): always with Drive Assist, whatever teleop_enabled says.
+            self._teleop.handle({**body, "assist": True})
+        elif self._teleop_enabled:
             self._teleop.handle(body)
         elif self._mapping_drivable():
             # Manual drive outside traffic control only to build a map, always with Drive Assist.
@@ -1371,8 +1570,8 @@ class RobotGatewayNode(Node):
     def _publish_authority_ok(self, ok: bool) -> None:
         from std_msgs.msg import Bool, String
 
-        # Map building: manual drive has the gate (the robot is out of traffic until the session ends).
-        if self._mapping_drivable():
+        # Map building, manual rescue: manual drive has the gate (the robot is out of traffic until it ends).
+        if self._mapping_drivable() or self._rescue_drivable():
             ok = True
         # RB-03: a STOP hold wins over any grant: the gate drops every velocity until RESUME.
         if self._motion_hold.held:
@@ -1419,11 +1618,14 @@ class RobotGatewayNode(Node):
             self.get_logger().info(f"[AuthorityGate] last_block_reason={reason}")
             self._last_logged_block_reason = reason
 
-        reason_pub = getattr(self, "_last_block_reason_pub", None)
-        if reason_pub is not None:
+        # On change, and once a second for a late listener (the evidence agent); the gate itself reads only the Bool.
+        text, now = reason if not ok else "OK", time.monotonic()
+        last_text, last_at = getattr(self, "_block_reason_sent", (None, 0.0))
+        if text != last_text or now - last_at >= 1.0:
             rmsg = String()
-            rmsg.data = reason if not ok else "OK"
-            reason_pub.publish(rmsg)
+            rmsg.data = text
+            self._last_block_reason_pub.publish(rmsg)
+            self._block_reason_sent = (text, now)
 
         msg = Bool()
         msg.data = bool(ok)
@@ -1655,6 +1857,8 @@ class RobotGatewayNode(Node):
             self._teleop.stop()
         if self._button_input is not None:
             self._button_input.close()
+        if getattr(self, "_signal_tower", None) is not None:
+            self._signal_tower.close()
         self.mqtt.stop()
         return super().destroy_node()
 
@@ -1676,17 +1880,19 @@ class RobotGatewayNode(Node):
         if not self.mqtt.publish(self.topic("interaction_confirm"), payload, qos=1):
             self.get_logger().warning("interaction_confirm queue full; message dropped")
 
-    def _on_button_timer(self) -> None:
-        if self._button_input is None or self._button_detector is None:
-            return
-        level = self._button_input.read_level()
-        if level is None:
-            return
-        t_ms = int(time.monotonic() * 1000)
-        if self._button_detector.sample(level, t_ms):
-            self._interaction.set_monotonic(time.monotonic())
-            self._interaction.on_button_press()
-        self._interaction.tick(time.monotonic())
+    def _poll_button(self, period_sec: float) -> None:
+        """Own thread: only the pin and its debounce. A press is handled on the executor like everything else."""
+        while True:
+            level = self._button_input.read_level()
+            if level is not None and self._button_detector.sample(level, int(time.monotonic() * 1000)):
+                self._inbox.put(("button", {}))
+                self._inbox_signal.trigger()
+            time.sleep(period_sec)
+
+    def _on_command_tick(self) -> None:
+        self._commands.router.tick()
+        if self._button_input is not None and self._button_input.available:
+            self._interaction.tick(time.monotonic())  # re-sends an unanswered confirm
 
     def _on_mqtt_message(self, topic: str, body: dict) -> None:
         # MQTT network thread: chỉ enqueue, không xử lý.
@@ -1724,6 +1930,9 @@ class RobotGatewayNode(Node):
                 if self._traffic_mode == "semantic_active" and self._handle_semantic_authority_command(body):
                     continue
                 self._commands.router.handle_message(body)
+            elif kind == "button":
+                self._interaction.set_monotonic(time.monotonic())
+                self._interaction.on_button_press()
             elif kind == "lab" and self._lab is not None:
                 self._lab.on_message(body)
             elif kind == "teleop" and self._teleop is not None:
@@ -1752,6 +1961,11 @@ class RobotGatewayNode(Node):
                 )
 
     def _handle_interaction_request(self, body: dict) -> None:
+        if isinstance(body, dict) and body.get("kind") == "INDICATOR":
+            # Signal tower hint from the Host (RobotIndicatorMessage), not a button arm.
+            if str(body.get("robotCode") or "") == self._robot_code:
+                self._host_hint.update(body.get("state"), body.get("ttlSeconds") or 0)
+            return
         try:
             req = parse_interaction_request(body, local_robot_code=self._robot_code)
         except InteractionContractError as exc:
@@ -1768,6 +1982,10 @@ class RobotGatewayNode(Node):
         self._interaction.handle_result(result)
 
     def _on_scan(self, msg: LaserScan) -> None:
+        # Kept as it is: the gaps are worked out when manual drive asks for them, not for every scan.
+        self._scan_latest = (msg, time.monotonic())
+
+    def _scan_gaps(self, msg: LaserScan) -> Optional[Gaps]:
         frame = msg.header.frame_id
         mount = self._laser_mount.get(frame)
         if mount is None:
@@ -1775,19 +1993,21 @@ class RobotGatewayNode(Node):
             try:
                 tf = self._tf_buffer.lookup_transform(self._base_frame, frame, Time()).transform
             except TransformException:
-                return
+                return None
             q = tf.rotation
             mount = (float(tf.translation.x), float(tf.translation.y), quaternion_to_yaw(q.x, q.y, q.z, q.w))
             self._laser_mount[frame] = mount
         points = scan_to_base_points(
             msg.ranges, msg.angle_min, msg.angle_increment, msg.range_min, msg.range_max, *mount
         )
-        self._gaps = corridor_gaps(points, self._footprint)
-        self._gaps_at = time.monotonic()
+        return corridor_gaps(points, self._footprint)
 
     def _fresh_gaps(self) -> Optional[Gaps]:
-        if self._gaps is None or time.monotonic() - self._gaps_at > self._scan_max_age:
+        if self._scan_latest is None or time.monotonic() - self._scan_latest[1] > self._scan_max_age:
             return None  # assist cannot see → no linear motion
+        scan = self._scan_latest[0]
+        if self._gaps is None or self._gaps_scan is not scan:
+            self._gaps, self._gaps_scan = self._scan_gaps(scan), scan
         return self._gaps
 
     def _publish_cmd_vel(self, linear: float, angular: float) -> None:
@@ -1824,11 +2044,15 @@ class RobotGatewayNode(Node):
     def _on_heartbeat_timer(self) -> None:
         seq = self._seq.next_heartbeat()
         system_actions = getattr(self, "_system_actions", None)
+        capabilities = list(system_actions.announced) if system_actions is not None else None
+        if getattr(self, "_human_confirm_enabled", False):
+            # A physical button: one press confirms every container of a handover stop the phone has scanned.
+            capabilities = (capabilities or []) + [HANDOVER_STOP_CAPABILITY]
         payload = build_heartbeat(
             robot_code=self._robot_code,
             boot_id=self._seq.boot_id,
             sequence=seq,
-            capabilities=system_actions.announced if system_actions is not None else None,
+            capabilities=capabilities,
         )
         self.mqtt.publish(self.topic("heartbeat"), payload)
 
@@ -1944,6 +2168,17 @@ class RobotGatewayNode(Node):
         self.mqtt.publish(self.topic("telemetry"), payload)
 
 
+def _resolve_pkg_path(value: str) -> str:
+    """``pkg:<package>/<relative path>`` → that file in the package's share directory; anything else as given."""
+    text = (value or "").strip()
+    if not text.startswith("pkg:"):
+        return text
+    package, _, rel = text[4:].partition("/")
+    from ament_index_python.packages import get_package_share_directory
+
+    return os.path.join(get_package_share_directory(package), rel)
+
+
 def main(args=None) -> None:
     rclpy.init(args=args)
     node = RobotGatewayNode()
@@ -1959,3 +2194,4 @@ def main(args=None) -> None:
 
 if __name__ == "__main__":
     main()
+

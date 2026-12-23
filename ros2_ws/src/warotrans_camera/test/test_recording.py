@@ -201,3 +201,19 @@ def test_start_with_the_same_key_twice_keeps_one_recording(tmp_path):
     assert sink._thread is thread and cam.viewers == 1
     sink.stop()
     assert cam.viewers == 0
+
+
+def test_the_last_frame_of_an_earlier_trip_is_not_recorded_while_the_camera_starts(tmp_path):
+    started: list[int] = []
+
+    def tick(clock: FakeClock):
+        started.append(clock.t)
+        if clock.t - started[0] < 3_000_000_000:          # the camera needs 3 s; latest() still holds an old frame
+            clock.cam.seq, clock.cam.frame = 7, jpeg(7)
+            clock.cam.mono, clock.cam.wall = clock.t - 195_000_000_000, clock.wall() - 195_000_000_000
+            return
+        steady(10)(clock)
+
+    segments = run_sink(tmp_path, tick, seconds=8.0)
+    assert segments and max(s.max_slot_error_ms for s in segments) < 10
+    assert segments[0].captured_from_utc_ns - FakeClock.WALL0 - started[0] >= 2_900_000_000

@@ -29,7 +29,8 @@ def _robot(api, robot_id: str) -> dict:
     return api.call("GET", f"/api/fleet/robots/{robot_id}")
 
 
-def _carry_and_cut(api, pair, name: str, cut_s: float):
+def _carry_and_cut(api, pair, name: str, cut_s: float, lab: bool = False):
+    """lab: through the Fault Injection Lab as a person does (cut for 900 s, Repair after cut_s)."""
     flows._free_both_or_explain(api, pair[1], pair[2], name)
     tr, jobs = base.request(api, pair[0], [(EP("EP-INBOUND"), EP("EP-SHELF-B"))])
     job_id = jobs[0]
@@ -40,7 +41,11 @@ def _carry_and_cut(api, pair, name: str, cut_s: float):
         job = states[job_id]
         if not cut and job["status"] == "RUNNING" and _onboard(job) and _moving(job):
             robot = _sim(pair, base.assignments(job_id)[-1][0])
-            robot.mqtt.cut_until(time.monotonic() + cut_s)  # Wi-Fi off: the robot keeps running, its link is gone
+            if lab:
+                cut["injection"] = api.call("POST", "/api/lab/injections", {
+                    "scenarioId": "IOT-01", "robotCode": robot.code, "ttlSeconds": 900}, ok=(200, 201))["id"]
+            else:
+                robot.mqtt.cut_until(time.monotonic() + cut_s)  # Wi-Fi off: the robot keeps running, its link is gone
             cut.update(robot=robot, at=time.time(), pose=(round(robot.x, 2), round(robot.y, 2)))
 
     w.run_until(lambda s: bool(cut), 400, jobs, on_tick=cut_when_carrying)
@@ -53,6 +58,10 @@ def _carry_and_cut(api, pair, name: str, cut_s: float):
     time.sleep(min(10.0, cut_s / 3))
     seen["movedWhileCutM"] = round(((robot.x - x0) ** 2 + (robot.y - y0) ** 2) ** 0.5, 3)
     seen["jobWhileCut"] = api.call("GET", f"{JOBS}/{job_id}")["status"]
+    if lab:
+        time.sleep(max(0.0, cut["at"] + cut_s - time.time()))
+        assert not _robot(api, robot.robot_id)["isOnline"], "it must stay offline until Repair"
+        api.call("POST", f"/api/lab/injections/{cut['injection']}/stop", {})
     _wait(lambda: _robot(api, robot.robot_id)["isOnline"], cut_s + 60, "the robot back online")
     seen["onlineAgainAfterS"] = round(time.time() - cut["at"], 1)
     return tr, job_id, jobs, w, robot, seen
@@ -69,6 +78,21 @@ def test_L1_a_30_s_network_cut_while_carrying_resumes_by_itself(api, pair):
     assert seen["movedWhileCutM"] < 0.05, "the robot must stand still while its link is down"
     assert states[job_id]["status"] == "COMPLETED", states[job_id]["status"]
     assert request["status"] == "COMPLETED", request["status"]
+    assert not seen["recoveryCase"], "a short cut must not open a payload recovery"
+
+
+def test_L5_the_lab_cuts_the_network_and_repair_gives_it_back(api, pair):
+    """IOT-01 from the Lab page while carrying; Repair reaches the robot although it is offline, and the trip goes on."""
+    tr, job_id, jobs, w, robot, seen = _carry_and_cut(api, pair, "L5", 40, lab=True)
+    states = w.run_until(base.terminal, 500, jobs)
+    w.stop()
+    w.assert_safe()
+    request = api.call("GET", f"{TR}/{tr}")
+    seen.update(job=states[job_id]["status"], request=request["status"], recoveryCase=_recovery(api, job_id) is not None)
+    print("[L5] " + json.dumps(seen))
+    assert seen["onlineAgainAfterS"] < 60, "Repair must reconnect it, not the 900 s limit"
+    assert seen["movedWhileCutM"] < 0.05, "the robot must stand still while its link is down"
+    assert states[job_id]["status"] == "COMPLETED" and request["status"] == "COMPLETED", seen
     assert not seen["recoveryCase"], "a short cut must not open a payload recovery"
 
 

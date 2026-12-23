@@ -147,8 +147,17 @@ class Spool:
                 for r in self._q(sql + " ORDER BY started_at_ns", args)]
 
     def recording(self, key: str) -> Optional[Recording]:
-        rows = [r for r in self.recordings(("RECORDING", "ENDED", "FINALIZED")) if r.key == key]
-        return rows[0] if rows else None
+        rows = self._q("SELECT key, started_at_ns, ended_at_ns, boot_session_id, job_step_id, directory, recording_id, run_id,"
+                       " state, profile, attempts FROM recordings WHERE key=? AND state != 'QUARANTINED'", (key,))
+        return Recording(*rows[0][:9], json.loads(rows[0][9]), rows[0][10]) if rows else None
+
+    def finalized_with_unregistered(self) -> list[Recording]:
+        """Finalized recordings that still hold a segment the Recorder does not know (closed after the finalize).
+        One query: a Pi keeps hundreds of old recordings and the upload pass runs every second."""
+        keys = self._q("SELECT r.key FROM recordings r WHERE r.state='FINALIZED' AND r.recording_id IS NOT NULL"
+                       " AND r.next_attempt_at <= ? AND EXISTS"
+                       " (SELECT 1 FROM segments s WHERE s.recording_key=r.key AND s.registered=0)", (self._clock(),))
+        return [rec for (key,) in keys if (rec := self.recording(key)) is not None]
 
     # ------------------------------------------------------------------ segments
 
@@ -184,6 +193,14 @@ class Spool:
         rows = self._q("SELECT info FROM segments WHERE recording_key=? AND registered=1 AND uploaded=0 AND next_attempt_at<=?"
                        " ORDER BY sequence_number", (recording_key, self._clock()))
         return [json.loads(r[0]) for r in rows]
+
+    def next_upload(self) -> Optional[dict]:
+        """The segment to send now: of the newest recording first (the trip someone is looking at; an old backlog waits
+        behind it), in recording order inside it. None when nothing is due."""
+        rows = self._q("SELECT s.info FROM segments s JOIN recordings r ON r.key = s.recording_key"
+                       " WHERE s.registered=1 AND s.uploaded=0 AND s.next_attempt_at<=? AND r.recording_id IS NOT NULL"
+                       " AND r.state != 'QUARANTINED' ORDER BY r.started_at_ns DESC, s.sequence_number LIMIT 1", (self._clock(),))
+        return json.loads(rows[0][0]) if rows else None
 
     def pending_upload_count(self) -> int:
         """Segments still owed to the Recorder (a quarantined recording owes nothing any more)."""

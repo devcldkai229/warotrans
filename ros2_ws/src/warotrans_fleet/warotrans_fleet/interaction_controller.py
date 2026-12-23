@@ -34,6 +34,8 @@ class ActiveInteraction:
     interaction_type: str
     container_id: str
     endpoint_id: str
+    request_message_id: Optional[str] = None
+    handover_stop: Optional[dict[str, Any]] = None
 
 
 PublishFn = Callable[[dict[str, Any]], None]
@@ -77,15 +79,13 @@ class InteractionController:
     def handle_request(self, req: InteractionRequest) -> None:
         if self.active is not None and self.active.job_step_id == req.job_step_id:
             # Idempotent re-arm of the same step (also after gateway restart + backend re-send).
-            self.active = ActiveInteraction(
-                job_id=req.job_id,
-                job_step_id=req.job_step_id,
-                interaction_type=req.interaction_type,
-                container_id=req.container_id,
-                endpoint_id=req.endpoint_id,
-            )
-            if self.state == InteractionState.CONFIRM_PENDING:
+            # A handover stop re-armed with a new version (Extend, new scans) replaces a pending press: the Host
+            # rejects a press that names the old version.
+            renewed = req.handover_stop is not None and req.message_id != self.active.request_message_id
+            self.active = self._from(req)
+            if self.state == InteractionState.CONFIRM_PENDING and not renewed:
                 return
+            self._clear_pending()
             self.state = InteractionState.ARMED
             self._info(
                 f"INTERACTION_ARMED (idempotent) type={req.interaction_type} "
@@ -108,17 +108,25 @@ class InteractionController:
                 )
                 return
 
-        self.active = ActiveInteraction(
+        self.active = self._from(req)
+        self.state = InteractionState.ARMED
+        stop = req.handover_stop
+        self._info(
+            f"INTERACTION_ARMED type={req.interaction_type} "
+            f"jobStepId={req.job_step_id} containerId={req.container_id} endpointId={req.endpoint_id}"
+            + (f" handoverStop={stop['id']} v{stop['version']} (confirms all containers)" if stop else "")
+        )
+
+    @staticmethod
+    def _from(req: InteractionRequest) -> ActiveInteraction:
+        return ActiveInteraction(
             job_id=req.job_id,
             job_step_id=req.job_step_id,
             interaction_type=req.interaction_type,
             container_id=req.container_id,
             endpoint_id=req.endpoint_id,
-        )
-        self.state = InteractionState.ARMED
-        self._info(
-            f"INTERACTION_ARMED type={req.interaction_type} "
-            f"jobStepId={req.job_step_id} containerId={req.container_id} endpointId={req.endpoint_id}"
+            request_message_id=req.message_id,
+            handover_stop=req.handover_stop,
         )
 
     def on_button_press(self) -> None:
@@ -139,6 +147,8 @@ class InteractionController:
             container_id=self.active.container_id,
             endpoint_id=self.active.endpoint_id,
             message_id=str(uuid4()),
+            request_message_id=self.active.request_message_id,
+            handover_stop=self.active.handover_stop,
         )
         self._pending_payload = payload
         self._pending_since_mono = self._mono

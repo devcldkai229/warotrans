@@ -52,6 +52,10 @@ class AgentState:
     paused_for_quota: bool = False
 
 
+# A log line's own time is believed up to this much before its arrival (a backlog), never after it.
+LATE_EVENT_MAX_S = 120.0
+
+
 class AgentCore:
     STOP_AFTER_S = 15.0
     RUN_FRESH_S = 10.0
@@ -121,12 +125,22 @@ class AgentCore:
             "mapVersion": self.map_version, "pathPoints": path, "pathHash": digest, "reason": reason}])
 
     def add_event(self, event_type: str, category: str, severity: str, payload: Optional[dict] = None,
-                  message: Optional[str] = None, x: Optional[float] = None, y: Optional[float] = None) -> None:
+                  message: Optional[str] = None, x: Optional[float] = None, y: Optional[float] = None,
+                  at: Optional[float] = None) -> None:
+        """`at`: when it happened (wall clock, s) if the source says so — a log line of a busy Pi reaches the agent
+        seconds after it was written, and the order of causes must not depend on that. Default: now."""
         if self.run_id is None:
             return
         self.state.events.append({
             "sourceEventId": str(uuid.uuid4()), "eventType": event_type, "category": category, "severity": severity,
-            "occurredAtUtc": iso(self._wall()), "x": x, "y": y, "message": message or event_type, "payload": payload or {}})
+            "occurredAtUtc": iso(self._event_time(at)), "x": x, "y": y, "message": message or event_type, "payload": payload or {}})
+
+    def _event_time(self, at: Optional[float]) -> int:
+        now = self._wall()
+        if at is None:
+            return now
+        stamp = int(at * 1e9)
+        return stamp if 0 <= now - stamp <= LATE_EVENT_MAX_S * 1e9 else now
 
     def add_clock_anchor(self, monotonic_ns: int, quality) -> None:
         self.spool.enqueue("anchors", None, [{

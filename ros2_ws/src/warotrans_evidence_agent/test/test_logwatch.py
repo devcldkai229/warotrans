@@ -72,3 +72,18 @@ def test_black_box_fits_the_recorder_payload_limit():
     box = w.blackbox("test", 190.0)
     assert len(json.dumps(box["payload"])) < 16_384
     assert box["payload"]["lines"][-1].endswith("x" * 10)
+
+
+def test_the_reason_of_a_cancelled_goal_is_an_event_of_its_own():
+    w = LogWatch()
+    assert w.offer(LogLine(50.3, INFO, "robot_gateway",
+                           "[HoldReplan] commandId=c1 held 6s; asking Nav2 for a new path (1/20)")) == []
+    ev = w.offer(LogLine(50.301, INFO, "robot_gateway", "[Nav2CancelRequested] commandId=c1 reason=REPLAN"))
+    assert [e["eventType"] for e in ev] == ["nav2.cancel.requested"] and ev[0]["at"] == 50.301
+    assert ev[0]["payload"] == {"commandId": "c1", "reason": "REPLAN", "requestedBy": "robot_gateway",
+                                "detail": "held 6s; asking Nav2 for a new path (1/20)"}
+    # Another cancel does not borrow the old explanation.
+    ev = w.offer(LogLine(60.0, INFO, "robot_gateway", "[Nav2CancelRequested] commandId=c1 reason=GRANT_LOSS"))
+    assert "detail" not in ev[0]["payload"]
+    assert w.offer(LogLine(61.0, INFO, "robot_gateway",
+                           "[Nav2CancelRequested] commandId=c1 already canceling (reason=REPLAN)")) == []

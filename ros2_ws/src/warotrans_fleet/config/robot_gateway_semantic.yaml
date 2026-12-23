@@ -57,6 +57,23 @@ robot_gateway:
     human_confirm_debounce_ms: 50
     human_confirm_min_interval_ms: 300
     human_confirm_resend_sec: 5.0
+    # Signal tower (signal_light.py, operator 2026-12-15): GREEN solid driving / slow blink idle and ready for a Job;
+    # YELLOW solid slowing (< signal_light_slow_below_mps), waiting for a zone, giving way or paused / slow blink waiting
+    # for a person (button armed, or the Host says the Job waits at this stop); RED solid fault (Job needs recovery,
+    # not localized, no link, nav failed, blocked > signal_light_stuck_after_sec) / fast blink emergency STOP or drive fault.
+    # BCM pins on gpiochip 4 (RBT-001 traffic-light LED module, direct drive, HIGH = on): G=GPIO22 pin 15, Y=GPIO23 pin 16, R=GPIO24 pin 18, GND pin 14.
+    signal_light_enabled: true
+    signal_light_gpiochip: 4
+    # 2026-12-16 operator re-wired the tower: RED GPIO22 (pin 15), YELLOW GPIO23 (pin 16), GREEN GPIO24 (pin 18), GND pin 14.
+    signal_light_green_pin: 24
+    signal_light_yellow_pin: 23
+    signal_light_red_pin: 22
+    signal_light_active_high: true
+    signal_light_slow_below_mps: 0.15
+    # NOTIFY voice: Ai-Thinker VC-02 kit on its USB serial. Unprovisioned manifest (no baud, no frames) = every NOTIFY
+    # answers VOICE_UNAVAILABLE until the firmware with the four sentences is flashed and measured.
+    voice_provider: "vc02_serial"
+    voice_manifest: "pkg:warotrans_fleet/config/voice_manifest_rbt001.yaml"
     # Arrival refine (2026-11-10 lab: after Nav2 SUCCEEDED the next AMCL update showed 0.16-0.28 m / 26-52 deg off).
     # AMCL updates in place while the robot settles; a miss beyond these limits drives the same goal again.
     amcl_nomotion_service: "/request_nomotion_update"
@@ -67,8 +84,8 @@ robot_gateway:
     # so a tighter limit only adds shuffling. Set the Endpoints' positionTolerance to 0.10 as well (was 0.12).
     arrival_refine_xy_m: 0.10      # the NAVIGATE's positionTolerance (Endpoint) wins when it is sent
     ignore_goal_yaw: true          # 2026-11-29: endpoints have no heading; position only, docking off
-    arrival_refine_yaw_rad: 0.0873 # 5 deg, operator 2026-11-15 (1 deg earlier that day; 0.15 before)
-    docking_align_yaw_rad: 0.0873  # align step skipped when already within 5 deg
+    arrival_refine_yaw_rad: 0.1745 # 10 deg, operator 2026-12-16 (5 deg 2026-11-15 shuffled on a skid-steer; 1 deg, 0.15 before)
+    docking_align_yaw_rad: 0.1745  # align step skipped when already within 10 deg (operator 2026-12-16, was 5)
     docking_approach_lateral_m: 0.05  # half the 0.10 m endpoint tolerance
     docking_approach_yaw_rad: 0.0873
     docking_min_run_in_m: 0.25     # every endpoint: turn >= 0.25 m out, then straight in along its heading

@@ -53,3 +53,6 @@ ros2_ws/scripts/_agent_pi_*ssh.py
 
 # Firmware build output (PlatformIO / IDF), never pushed
 firmware/*/build/
+
+# Voice firmware images built from the proprietary Unisound SDK, never pushed
+/output/

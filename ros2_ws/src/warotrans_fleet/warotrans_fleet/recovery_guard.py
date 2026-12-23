@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from dataclasses import dataclass
-from typing import Iterable, Optional, Sequence
+from typing import Callable, Iterable, Optional, Sequence
 
 Point = Sequence[float]
 
@@ -111,6 +112,37 @@ def clearance_block_reason(
     return "INVALID_REQUEST"
 
 
+def scan_points(
+    ranges: Sequence[float], range_min: float, range_max: float, angle_min: float, angle_increment: float,
+    x: float, y: float, yaw: float,
+) -> list[tuple[float, float]]:
+    """Scan returns as base-frame points; (x, y, yaw) is the scanner in the base frame."""
+    points = []
+    for i, r in enumerate(ranges):
+        if math.isfinite(r) and range_min <= r <= range_max:
+            a = angle_min + i * angle_increment + yaw
+            points.append((x + r * math.cos(a), y + r * math.sin(a)))
+    return points
+
+
+def wait_until(
+    done: Callable[[], bool], timeout_sec: float, poll_sec: float = 0.02,
+    clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
+) -> bool:
+    """True once done(), False after timeout_sec.
+
+    A plain sleep, on purpose: the former ROS rates and awaited futures needed a free executor thread to wake them, and
+    with several manoeuvres pending at once the node was left at 100 % of a core with authorizations timing out
+    (RBT-001, 2026-12-19).
+    """
+    deadline = clock() + timeout_sec
+    while not done():
+        if clock() >= deadline:
+            return False
+        sleep(poll_sec)
+    return True
+
+
 def decision_record(kind: str, amount: float, reason: Optional[str]) -> str:
     return json.dumps({"kind": kind, "amount": round(amount, 3), "allowed": reason is None, "reason": reason})
 
@@ -134,6 +166,10 @@ try:  # pragma: no cover - only with ROS
 except ImportError:  # pragma: no cover
     _HAS_RCLPY = False
 
+
+ACCEPT_TIMEOUT_SEC = 2.0
+MANOEUVRE_TIMEOUT_SEC = 30.0  # Nav2's own time allowance (10 s) ends a manoeuvre long before this
+CANCEL_TIMEOUT_SEC = 3.0
 
 if _HAS_RCLPY:  # pragma: no cover - needs rclpy; the decisions are tested through the functions above
 
@@ -167,7 +203,7 @@ if _HAS_RCLPY:  # pragma: no cover - needs rclpy; the decisions are tested throu
             self._group = ReentrantCallbackGroup()
             self._tf = Buffer()
             self._listener = TransformListener(self._tf, self)
-            self._scan: Optional[tuple[float, list[tuple[float, float]]]] = None
+            self._scan: Optional[tuple[float, LaserScan]] = None
             self.create_subscription(
                 LaserScan, str(self.get_parameter("scan_topic").value), self._on_scan, qos_profile_sensor_data,
                 callback_group=self._group,
@@ -191,44 +227,37 @@ if _HAS_RCLPY:  # pragma: no cover - needs rclpy; the decisions are tested throu
             self.get_logger().info(f"recovery guard up (traffic authorization required: {self._require_traffic})")
 
         def _on_scan(self, msg: "LaserScan") -> None:
+            # Kept raw: points are only needed when a recovery is asked for, not ten times a second.
+            self._scan = (self._now(), msg)
+
+        def _now(self) -> float:
+            return self.get_clock().now().nanoseconds / 1e9
+
+        def _points(self, msg: "LaserScan") -> Optional[list[tuple[float, float]]]:
             try:
                 tr = self._tf.lookup_transform(self._base, msg.header.frame_id, rclpy.time.Time())
             except Exception:  # noqa: BLE001 - no transform: no usable scan, which refuses recovery
-                self._scan = None
-                return
-            q = tr.transform.rotation
+                return None
+            q, t = tr.transform.rotation, tr.transform.translation
             yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
-            ox, oy = tr.transform.translation.x, tr.transform.translation.y
-            points = []
-            for i, r in enumerate(msg.ranges):
-                if math.isfinite(r) and msg.range_min <= r <= msg.range_max:
-                    a = msg.angle_min + i * msg.angle_increment + yaw
-                    points.append((ox + r * math.cos(a), oy + r * math.sin(a)))
-            self._scan = (self.get_clock().now().nanoseconds / 1e9, points)
+            return scan_points(msg.ranges, msg.range_min, msg.range_max, msg.angle_min, msg.angle_increment, t.x, t.y, yaw)
 
         def _clearance_reason(self, kind: str, amount: float) -> Optional[str]:
             pose_known = self._tf.can_transform(self._global, self._base, rclpy.time.Time())
             scan = self._scan
-            age = None if scan is None else self.get_clock().now().nanoseconds / 1e9 - scan[0]
-            return clearance_block_reason(self._cfg, kind, amount, None if scan is None else scan[1], age, pose_known)
+            age = None if scan is None else self._now() - scan[0]
+            return clearance_block_reason(self._cfg, kind, amount, None if scan is None else self._points(scan[1]), age, pose_known)
 
-        async def _traffic_reason(self, kind: str) -> Optional[str]:
+        def _traffic_reason(self, kind: str) -> Optional[str]:
             if not self._require_traffic:
                 return None
             client = self._authorize[kind]
             if not client.service_is_ready():
                 return "TRAFFIC_AUTHORIZATION_UNAVAILABLE"
             future = client.call_async(Trigger.Request())
-            done = self.create_rate(50, self.get_clock())
-            deadline = self.get_clock().now().nanoseconds / 1e9 + self._traffic_timeout
-            try:
-                while not future.done():
-                    if self.get_clock().now().nanoseconds / 1e9 > deadline:
-                        future.cancel()
-                        return "TRAFFIC_AUTHORIZATION_TIMEOUT"
-                    done.sleep()
-            finally:
-                self.destroy_rate(done)
+            if not wait_until(future.done, self._traffic_timeout):
+                client.remove_pending_request(future)
+                return "TRAFFIC_AUTHORIZATION_TIMEOUT"
             response = future.result()
             if response is None:
                 return "TRAFFIC_AUTHORIZATION_UNAVAILABLE"
@@ -243,48 +272,52 @@ if _HAS_RCLPY:  # pragma: no cover - needs rclpy; the decisions are tested throu
                 self.get_logger().warning(f"recovery refused, robot not commanded: {text}")
 
         def _executor_for(self, kind: str, action):
-            async def execute(goal_handle):
+            def execute(goal_handle):
                 amount = goal_handle.request.target.x if kind == "backup" else goal_handle.request.target_yaw
                 reason = self._clearance_reason(kind, float(amount))
                 if reason is None:
-                    reason = await self._traffic_reason(kind)
+                    reason = self._traffic_reason(kind)
                 self._publish(kind, float(amount), reason)
                 result = action.Result()
                 if reason is not None:
                     result.error_code = action.Result.COLLISION_AHEAD if "CLEAR" in reason or "FOOTPRINT" in reason else action.Result.UNKNOWN
                     goal_handle.abort()
                     return result
-                return await self._forward(kind, action, goal_handle)
+                return self._forward(kind, action, goal_handle)
             return execute
 
-        async def _forward(self, kind: str, action, goal_handle):
+        def _forward(self, kind: str, action, goal_handle):
             client = self._downstream[kind]
             result = action.Result()
+            result.error_code = action.Result.UNKNOWN
             if not client.server_is_ready():
-                result.error_code = action.Result.UNKNOWN
                 goal_handle.abort()
                 return result
-            inner = await client.send_goal_async(goal_handle.request)
-            if not inner.accepted:
-                result.error_code = action.Result.UNKNOWN
+            sent = client.send_goal_async(goal_handle.request)
+            if not wait_until(sent.done, ACCEPT_TIMEOUT_SEC):
+                # Accepted after we gave up: nobody would watch it, so it is cancelled as soon as the answer comes.
+                sent.add_done_callback(lambda f: f.result().cancel_goal_async() if f.result() and f.result().accepted else None)
+                self.get_logger().warning(f"{kind}: Nav2 did not answer within {ACCEPT_TIMEOUT_SEC:.0f} s, given up")
+                goal_handle.abort()
+                return result
+            inner = sent.result()
+            if inner is None or not inner.accepted:
                 goal_handle.abort()
                 return result
             done = inner.get_result_async()
-            canceled = False
-            rate = self.create_rate(20, self.get_clock())
-            try:
-                while not done.done():
-                    if goal_handle.is_cancel_requested and not canceled:
-                        canceled = True
-                        inner.cancel_goal_async()
-                    rate.sleep()
-            finally:
-                self.destroy_rate(rate)
+            finished = wait_until(lambda: done.done() or goal_handle.is_cancel_requested, MANOEUVRE_TIMEOUT_SEC, 0.05)
+            if not done.done():
+                inner.cancel_goal_async()
+                if not wait_until(done.done, CANCEL_TIMEOUT_SEC, 0.05):
+                    self.get_logger().warning(f"{kind}: Nav2 sent no result after the cancel")
+                    goal_handle.canceled() if goal_handle.is_cancel_requested else goal_handle.abort()
+                    return result
+                if not finished:
+                    self.get_logger().warning(f"{kind}: longer than {MANOEUVRE_TIMEOUT_SEC:.0f} s, cancelled")
             wrapped = done.result()
-            status = wrapped.status
-            if status == 4:  # SUCCEEDED
+            if wrapped.status == 4:  # SUCCEEDED
                 goal_handle.succeed()
-            elif status == 5 or goal_handle.is_cancel_requested:  # CANCELED
+            elif goal_handle.is_cancel_requested:
                 goal_handle.canceled()
             else:
                 goal_handle.abort()
@@ -293,7 +326,7 @@ if _HAS_RCLPY:  # pragma: no cover - needs rclpy; the decisions are tested throu
     def main(args=None) -> None:
         rclpy.init(args=args)
         node = RecoveryGuard()
-        executor = MultiThreadedExecutor(num_threads=4)
+        executor = MultiThreadedExecutor(num_threads=8)  # running manoeuvres wait in their thread
         executor.add_node(node)
         try:
             executor.spin()

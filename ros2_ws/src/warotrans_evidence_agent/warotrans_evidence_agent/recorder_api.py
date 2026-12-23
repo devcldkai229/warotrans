@@ -118,14 +118,18 @@ class RecorderApi:
             raise ApiError(0, str(exc), "POST /live/frame") from exc
 
 
-def put_file(grant: dict, path: str, rate_limit_bps: Optional[float] = None, timeout: Optional[float] = None) -> int:
+#: Seconds one 64 KiB piece (or the answer) may take. Not a limit on the whole file: a slow upload goes on, a connection
+#: that stopped moving is given up and tried again on a new one (2026-12-19: the timeout grew with the file size, and a
+#: stuck 30 MB upload was held for 235 s).
+STALL_TIMEOUT_S = 30.0
+
+
+def put_file(grant: dict, path: str, rate_limit_bps: Optional[float] = None, timeout: float = STALL_TIMEOUT_S) -> int:
     """PUTs a file to a presigned URL with the granted headers. Optional bandwidth cap in bytes/s (Nav2 keeps the
-    network). The timeout follows the size: a 36 MB segment at 2 MB/s needs 18 s, never a fixed 120 s guess."""
+    network). ``timeout`` is per socket operation, see STALL_TIMEOUT_S."""
     with open(path, "rb") as f:
         body = f.read()
     size = len(body)
-    if timeout is None:
-        timeout = 60.0 + (size / rate_limit_bps * 1.5 if rate_limit_bps else size / 250_000)
     req = urllib.request.Request(grant["url"], data=_Throttled(body, rate_limit_bps), method=grant.get("method", "PUT"))
     for name, value in (grant.get("headers") or {}).items():
         req.add_header(name, value)

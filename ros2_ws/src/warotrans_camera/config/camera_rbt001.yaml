@@ -5,7 +5,7 @@ camera_stream:
     width: 1280
     height: 720
     framerate: 15
-    quality: 80
+    quality: 65                # 80 recorded ~1 MB/s: too much for a shared Wi-Fi with two robots and live viewers
     rotation: 0
     camera_model: "Raspberry Pi Camera Module 3"
-    segment_seconds: 30.0
+    segment_seconds: 10.0      # short files: video reaches the replay while the trip still runs

@@ -2,10 +2,10 @@
 
 The backend's /api/lab sends {action: inject|clear, injectionId, scenarioId, ttlSeconds, parameters} on the robot's
 ``lab`` MQTT topic. The gateway obeys only when it runs with lab_enabled (LAB_ENABLED=true on a test robot), and every
-fault ends by itself after its TTL even if the clear message never arrives (IOT-01 cuts the link that would carry it).
+fault ends by itself after its TTL even if the clear message never arrives.
 
 What each scenario does on the robot (the gateway applies the side effects; this module only keeps the state):
-  IOT-01  MQTT link dropped for the TTL (the gateway disconnects and does not reconnect)
+  IOT-01  no network for the TTL or until cleared: nothing sent, nothing received but lab messages, then a reconnect
   IOT-02  lidar motor stopped for the TTL (/scan goes silent)
   IOT-03  the robot's clock reported +offset_s (evidence agent clock anchors)
   NAV-01  the next ``count`` Nav2 goals are sent to an unreachable point, so Nav2 really aborts and the gateway retries

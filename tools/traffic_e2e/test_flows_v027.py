@@ -45,8 +45,9 @@ def _request(api, warehouse_id: str, moves: list[tuple[str, str]], enqueue: bool
         "groups": [{"groupKey": "e2e", "productId": prod, "containerCount": len(moves), "quantityPerContainer": 1}]})
     containers = [c["id"] for c in (made.get("containers") or made.get("items") or [])]
     assert len(containers) == len(moves), made
-    # New boxes from the Inbound gate onto a shelf need a CONFIRMED inbound voucher (phiếu nhập, since 2026-12).
-    admitted = [c for c, (s, d) in zip(containers, moves) if s == "EP-INBOUND" and d != "EP-OUTBOUND"]
+    # Every box needs a CONFIRMED inbound voucher (phiếu nhập) before a robot may move it, unless it goes straight from
+    # the Inbound gate to the Outbound gate.
+    admitted = [c for c, (s, d) in zip(containers, moves) if not (s == "EP-INBOUND" and d == "EP-OUTBOUND")]
     if admitted:
         api.call("POST", "/api/warehouse/stock-vouchers", {"warehouseId": warehouse_id, "type": "INBOUND",
                                                            "note": f"E2E {base.RUN}", "containerIds": admitted, "confirm": True})

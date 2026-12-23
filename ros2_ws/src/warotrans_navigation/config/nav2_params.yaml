@@ -115,7 +115,9 @@ controller_server:
       stateful: true
       plugin: "nav2_controller::SimpleGoalChecker"
       xy_goal_tolerance: 0.15
-      yaw_goal_tolerance: 0.0873
+      # 2026-12-16 operator: 7 deg (was 5). The gateway aligns only beyond 10 deg (docking_align_yaw_rad /
+      # arrival_refine_yaw_rad) and stops here below 7: a margin, so a skid-steer is not asked for the last degrees.
+      yaw_goal_tolerance: 0.1222
 
     FollowPath:
       plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
@@ -579,3 +581,15 @@ collision_monitor:
       type: "scan"
       topic: "/scan"
       enabled: true
+
+# -----------------------------------------------------------------------------
+# Bond heartbeat (all lifecycle nodes that load this file)
+#   Nav2 default is 0.1 s. Every lifecycle node publishes on the one /bond topic
+#   and every bond subscriber receives all of them: ~28 nodes x 10 Hz = ~270 msg/s,
+#   delivered to ~28 subscribers. With 1.0 s, RBT-001 idle CPU went 73 % -> ~55 %
+#   (2026-12-14; the managers' own side stays 10 Hz). 1.0 s keeps crash detection inside
+#   the lifecycle managers' bond_timeout (4 s default, 25 s in navigation.launch.py).
+# -----------------------------------------------------------------------------
+/**:
+  ros__parameters:
+    bond_heartbeat_period: 1.0

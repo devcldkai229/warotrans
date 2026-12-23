@@ -2,7 +2,7 @@
 
 Created only when the gateway runs with lab_enabled (LAB_ENABLED=true on a test robot); otherwise nothing here exists and
 lab messages are ignored. Side effects:
-  IOT-01  ReconnectingMqttPublisher.cut_until(TTL end)
+  IOT-01  ReconnectingMqttPublisher.cut_until(TTL end); only the lab topic is still heard, so a clear repairs it early
   IOT-02  the lidar driver hangs: sllidar_node is suspended (SIGSTOP) and resumed (SIGCONT) at the end, so /scan
           really goes silent (its /stop_motor service does not stop /scan: lab 2026-11-24)
   IOT-03  /lab/faults (latched JSON) tells the evidence agent the clock offset to report

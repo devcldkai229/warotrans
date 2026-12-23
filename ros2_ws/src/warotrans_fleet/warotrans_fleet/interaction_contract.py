@@ -11,6 +11,8 @@ from typing import Any, Optional
 from uuid import uuid4
 
 SCHEMA_VERSION = 1
+# Heartbeat capability: one press confirms every container of a handover stop (Host arms it after the phone scans).
+HANDOVER_STOP_CAPABILITY = "HANDOVER_STOP_CONFIRM_V1"
 SUPPORTED_INTERACTION_TYPES = frozenset({"PICKUP_CONFIRM", "DROPOFF_CONFIRM"})
 TERMINAL_REJECT_REASONS = frozenset(
     {
@@ -23,6 +25,11 @@ TERMINAL_REJECT_REASONS = frozenset(
         "handover_container_mismatch",
         "interaction_endpoint_mismatch",
         "job_not_running",
+        "handover_stop_changed",
+        "handover_stop_not_found",
+        "handover_stop_button_unavailable",
+        "handover_scans_required",
+        "interaction_arm_changed",
     }
 )
 
@@ -41,6 +48,8 @@ class InteractionRequest:
     container_id: str
     endpoint_id: str
     sent_at: str
+    # Grouped handover stop {id, moveId, version, containerIds}: echoed back so the Host confirms all containers at once.
+    handover_stop: Optional[dict[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +85,13 @@ def parse_interaction_request(body: dict[str, Any], *, local_robot_code: str) ->
     message_id = str(body.get("messageId") or "")
     if not job_step_id or not job_id or not container_id or not endpoint_id or not message_id:
         raise InteractionContractError("jobId/jobStepId/containerId/endpointId/messageId required")
+    handover_stop = body.get("handoverStop")
+    if handover_stop is not None:
+        if not isinstance(handover_stop, dict) or not handover_stop.get("id") or not handover_stop.get("moveId") \
+                or not isinstance(handover_stop.get("version"), int):
+            raise InteractionContractError("handoverStop needs id, moveId and an integer version")
+        handover_stop = {"id": str(handover_stop["id"]), "moveId": str(handover_stop["moveId"]),
+                         "version": int(handover_stop["version"])}
     return InteractionRequest(
         message_id=message_id,
         robot_code=robot_code,
@@ -85,6 +101,7 @@ def parse_interaction_request(body: dict[str, Any], *, local_robot_code: str) ->
         container_id=container_id,
         endpoint_id=endpoint_id,
         sent_at=str(body.get("sentAt") or utc_now_iso()),
+        handover_stop=handover_stop,
     )
 
 
@@ -124,8 +141,10 @@ def build_interaction_confirm(
     container_id: str,
     endpoint_id: str,
     message_id: Optional[str] = None,
+    request_message_id: Optional[str] = None,
+    handover_stop: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    return {
+    payload = {
         "schemaVersion": SCHEMA_VERSION,
         "messageId": message_id or str(uuid4()),
         "robotCode": robot_code,
@@ -139,3 +158,7 @@ def build_interaction_confirm(
         "endpointId": endpoint_id,
         "source": "ROBOT_BUTTON",
     }
+    if handover_stop is not None:
+        payload["requestMessageId"] = request_message_id
+        payload["handoverStop"] = dict(handover_stop)
+    return payload

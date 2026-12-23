@@ -1,7 +1,12 @@
 """Moves what is in the spool to the Evidence Recorder, in order, at its own pace, surviving any interruption.
 
-One ``pump()`` does a bounded amount of work and returns; the agent calls it from a background thread. Every step can
-be repeated (the Recorder is idempotent), so a crash between "sent" and "marked" only causes a harmless resend.
+The work is split in two passes, each on its own thread of the agent, because a video file can take minutes on a bad
+network: ``sync()`` sends the small things (bind, register, finalize, path, events) and ``upload_pass()`` the files. On
+2026-12-19 one thread did both: a 30 MB file stuck in the Wi-Fi for 235 s held back every event and the driven path of
+both robots, and the registration of every later segment, until the trips were over. ``pump()`` runs both once (tests).
+
+Every step can be repeated (the Recorder is idempotent), so a crash between "sent" and "marked" only causes a harmless
+resend.
 
 Per recording: bind it to the robot's run (``409 no_run_yet`` → ask again later), register closed segments in sequence
 order, upload each through its presigned grant, finalize once the recording ended and every segment is registered
@@ -66,6 +71,7 @@ class Uploader:
         self.settle_s = settle_s
         self.orphan_after_s = orphan_after_s
         self.last_error = ""
+        self._deleted: set[str] = set()   # files already removed: not looked for again on every pass
 
     def _warn(self, text: str) -> None:
         self.last_error = text
@@ -73,7 +79,16 @@ class Uploader:
             self.log.warning(text)
 
     def pump(self, max_uploads: int = 3) -> dict:
+        stats = self.sync()
+        stats["uploaded"] = self.upload_pass(max_uploads)
+        return stats
+
+    def sync(self) -> dict:
+        """Everything small: what makes a segment uploadable, and the trip's path, plans and events. Never waits for a
+        video file."""
         stats = {"bound": 0, "registered": 0, "uploaded": 0, "finalized": 0, "batches": 0}
+        # Telemetry first: it is what a person (or the AI) reads while the trip is still running.
+        stats["batches"] = self._send_batches()
         for rec in self.spool.recordings(("RECORDING", "ENDED"), due_only=True):
             if rec.recording_id is None and not self._bind(rec):
                 continue
@@ -85,20 +100,22 @@ class Uploader:
                 if self._finalize(rec):
                     stats["finalized"] += 1
         # A segment closed after the finalize still goes up (the Recorder seals it as its own group).
-        for rec in self.spool.recordings(("FINALIZED",), due_only=True):
-            if rec.recording_id is not None:
-                stats["registered"] += self._register(rec)
-        # Newest first: the trip that just ran is the one someone will replay; an old backlog waits behind it.
-        for rec in sorted(self.spool.recordings(("RECORDING", "ENDED", "FINALIZED")), key=lambda r: r.started_at_ns,
-                          reverse=True):
-            if rec.recording_id is None or stats["uploaded"] >= max_uploads:
-                continue
-            for info in self.spool.due_uploads(rec.key)[: max_uploads - stats["uploaded"]]:
-                stats["uploaded"] += self._upload(info)
-        stats["batches"] = self._send_batches()
+        for rec in self.spool.finalized_with_unregistered():
+            stats["registered"] += self._register(rec)
+        return stats
+
+    def upload_pass(self, max_uploads: int = 3) -> int:
+        """Up to ``max_uploads`` files, choosing again before each one: a segment registered meanwhile by ``sync()`` (the
+        running trip) goes before an older backlog."""
+        uploaded = 0
+        for _ in range(max_uploads):
+            info = self.spool.next_upload()
+            if info is None:
+                break
+            uploaded += self._upload(info)
         if self.delete_uploaded:
             self._delete_confirmed()
-        return stats
+        return uploaded
 
     # ------------------------------------------------------------------ steps
 
@@ -191,7 +208,8 @@ class Uploader:
             if exc.status == 412:  # already stored (an earlier attempt got through)
                 self.spool.mark_uploaded(sid)
                 return 1
-            self.spool.segment_failed(sid, str(exc), backoff(1))
+            # A cut or stalled connection is tried again soon on a new one; the wait grows when it keeps failing.
+            self.spool.segment_failed(sid, str(exc), backoff(self.spool.segment_attempts(sid), 2.0))
             self._warn(f"evidence: upload {sid}: {exc}")
             return 0
         self.spool.mark_uploaded(sid)
@@ -212,6 +230,8 @@ class Uploader:
             except ApiError as exc:
                 if exc.transient:
                     self.spool.batch_failed(batch_id, backoff(1))
+                    if exc.status == 0:
+                        break  # the Recorder cannot be reached: the other batches would each wait for the timeout too
                     continue
                 self._warn(f"evidence: {kind} batch refused: {exc}")  # bad batch: dropped, never blocks the rest
             self.spool.batch_done(batch_id)
@@ -220,9 +240,13 @@ class Uploader:
 
     def _delete_confirmed(self) -> None:
         for path in self.spool.uploaded_files():
+            if path in self._deleted:
+                continue
             try:
                 os.remove(path)
             except FileNotFoundError:
                 pass
             except OSError as exc:
                 self._warn(f"evidence: cannot delete {path}: {exc}")
+                continue
+            self._deleted.add(path)

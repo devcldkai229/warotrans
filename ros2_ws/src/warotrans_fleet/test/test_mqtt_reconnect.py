@@ -81,3 +81,70 @@ def test_publisher_reconnects_after_failed_connect():
     assert topic.endswith("/heartbeat")
     assert "schemaVersion" in body
     pub.stop()
+
+
+class _Msg:
+    def __init__(self, topic: str, body: bytes = b"{}") -> None:
+        self.topic, self.payload = topic, body
+
+
+class _SubscribingClient(FakeMqttClient):
+    def __init__(self, client_id: str) -> None:
+        super().__init__(client_id)
+        self.subscribed: List[str] = []
+        self.on_message = None
+
+    def subscribe(self, topic: str, qos: int = 0) -> Any:
+        self.subscribed.append(topic)
+
+
+def _wait(condition, timeout: float = 3.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if condition():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_lab_cut_silences_the_robot_hears_only_the_lab_and_is_repaired_early():
+    clients: List[_SubscribingClient] = []
+    heard: List[str] = []
+    pub = ReconnectingMqttPublisher(
+        host="localhost", port=1883, client_id="test", reconnect_backoff_sec=0.05, max_backoff_sec=0.1,
+        client_factory=lambda cid: clients.append(_SubscribingClient(cid)) or clients[-1],
+        subscribe_topic=["r/lab", "r/command"], cut_passthrough_topic="r/lab",
+        on_message=lambda topic, _body: heard.append(topic))
+    pub.start()
+    try:
+        assert _wait(lambda: pub.is_connected)
+        pub.cut_until(time.monotonic() + 60.0)
+        assert not pub.is_connected  # the gateway sees a lost link at once: no grant renewed, the gate shuts
+        time.sleep(0.5)  # the worker may be inside its 0.2 s queue wait
+        pub.publish("r/heartbeat", {"n": 1})
+        time.sleep(0.5)
+        assert clients[0].published == []
+        clients[0].on_message(None, None, _Msg("r/command"))
+        clients[0].on_message(None, None, _Msg("r/lab"))
+        assert heard == ["r/lab"]  # a command sent meanwhile is lost; the Lab still reaches the robot
+        pub.cut_until(0.0)  # Repair, long before the 60 s are over
+        assert _wait(lambda: len(clients) == 2 and pub.is_connected and clients[1].published)
+        assert clients[1].subscribed == ["r/lab", "r/command"]
+    finally:
+        pub.stop()
+
+
+def test_lab_cut_ends_by_itself():
+    clients: List[_SubscribingClient] = []
+    pub = ReconnectingMqttPublisher(
+        host="localhost", port=1883, client_id="test", reconnect_backoff_sec=0.05,
+        client_factory=lambda cid: clients.append(_SubscribingClient(cid)) or clients[-1],
+        subscribe_topic="r/lab", cut_passthrough_topic="r/lab")
+    pub.start()
+    try:
+        assert _wait(lambda: pub.is_connected)
+        pub.cut_until(time.monotonic() + 0.6)
+        assert not pub.is_connected
+        assert _wait(lambda: len(clients) == 2 and pub.is_connected)
+    finally:
+        pub.stop()

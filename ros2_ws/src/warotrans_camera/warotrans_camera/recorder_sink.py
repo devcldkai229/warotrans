@@ -220,8 +220,11 @@ class RecorderSink:
                 k += 1
                 frame, seq, cap_mono, cap_wall = self.source.latest()
                 now = self._mono()
-                if frame is None or (seq == last_seq and (now - last_new_frame_mono) / 1e9 > self.CAMERA_LOST_S):
-                    # Camera not delivering: close what we have, the timeline will show a gap.
+                if (frame is None or (now - cap_mono) / 1e9 > self.CAMERA_LOST_S
+                        or (seq == last_seq and (now - last_new_frame_mono) / 1e9 > self.CAMERA_LOST_S)):
+                    # Camera not delivering: close what we have, the timeline will show a gap. A frame captured long ago
+                    # is no delivery either: while the camera starts, its newest frame is still the last one of the
+                    # previous trip (lab 2026-12-19: the first second of a trip showed a picture 195 s old).
                     if current is not None:
                         self._close(current)
                         current = None

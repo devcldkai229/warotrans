@@ -4,7 +4,7 @@ import pytest
 from fleet_fakes import Harness, navigate
 
 from warotrans_fleet.command_contract import CommandRejected, parse_navigate_target
-from warotrans_fleet.cruise_speed import CruiseSpeed
+from warotrans_fleet.cruise_speed import CruiseSpeed, capped_speeds
 
 
 def _speed(ok: bool = True):
@@ -68,3 +68,15 @@ def test_a_lower_robot_ceiling_also_cuts_the_tuned_speed():
     assert s.on_navigate(0.40) is None and s.current == 0.30   # already at the ceiling: nothing to change
     assert s.on_navigate(0.20) == 0.20
     assert applied == [0.30, 0.20]
+
+
+def test_docking_controllers_never_drive_faster_than_the_robot_speed_setting():
+    # 2026-12-16: robot set to 0.10 m/s on the web, FollowPathReverse still backed out at its own 0.20 m/s.
+    tuned = {"FollowPathReverse.desired_linear_vel": 0.20, "FollowPathDock.desired_linear_vel": 0.15,
+             "FollowPathAlign.desired_linear_vel": 0.05}
+    assert capped_speeds(tuned, 0.10) == {"FollowPathReverse.desired_linear_vel": 0.10,
+                                          "FollowPathDock.desired_linear_vel": 0.10,
+                                          "FollowPathAlign.desired_linear_vel": 0.05}
+    # A faster setting never speeds the docking stages up: they keep their own tuned speed.
+    assert capped_speeds(tuned, 0.35) == tuned
+    assert capped_speeds({"X.desired_linear_vel": 0.0}, 0.2) == {}

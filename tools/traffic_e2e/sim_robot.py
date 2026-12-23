@@ -319,6 +319,7 @@ class SimRobot:
             client_factory=default_paho_factory,
             subscribe_topic=[self.topic("command"), f"{self.prefix}/traffic/epoch", self.topic("lab")],
             on_message=self._on_message,
+            cut_passthrough_topic=self.topic("lab"),
         )
         self.client = SemanticTrafficClient(
             robot_code=code,
@@ -442,7 +443,7 @@ class SimRobot:
 
     # ------------------------------------------------------------------ downlink
 
-    # ------------------------------------------------------------------ Fault Injection Lab (PR-01 only)
+    # ------------------------------------------------------------------ Fault Injection Lab (PR-01, IOT-01)
 
     @property
     def broken(self) -> bool:
@@ -467,6 +468,11 @@ class SimRobot:
         return None
 
     def _on_lab(self, body: dict[str, Any]) -> None:
+        if body.get("scenarioId") == "IOT-01":  # no network until cleared or the TTL ends, as the real gateway
+            ttl = min(max(float(body.get("ttlSeconds") or 0), 1.0), 900.0)
+            self.mqtt.cut_until(time.monotonic() + ttl if body.get("action") == "inject" else 0.0)
+            log.warning("%s LAB IOT-01 %s", self.code, body.get("action"))
+            return
         if body.get("scenarioId") != BREAKDOWN_SCENARIO:
             return  # the other lab faults are the real gateway's (lab_faults.py)
         injection = str(body.get("injectionId") or "")

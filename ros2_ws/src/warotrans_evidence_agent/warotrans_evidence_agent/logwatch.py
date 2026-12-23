@@ -6,7 +6,9 @@
 - Black box: the last BLACKBOX_SECONDS of all lines (INFO and up) stay in memory. A trigger — an ERROR/FATAL line,
   a Nav2 abort, a silent sensor, the gate closed while holding a grant — snapshots them into a `robot.blackbox`
   event (at most one per BLACKBOX_COOLDOWN_S), so the minutes before a fault are on record even when nobody asked.
-- Both are also written to a daily JSONL file on the robot, kept RETENTION_DAYS days: what happened between trips
+- Key lines: a few INFO lines that decide an investigation go out as events of their own. Nav2 only ever says "goal
+  CANCELED"; the gateway's line says who cancelled it and why (a new path wanted, the grant lost, an operator).
+- All are also written to a daily JSONL file on the robot, kept RETENTION_DAYS days: what happened between trips
   (no Recorder run open) is not lost and can be collected later.
 """
 
@@ -31,6 +33,8 @@ LINE_CHARS = 240
 BLACKBOX_MAX_CHARS = 14_000             # the Recorder keeps payloads up to 16 384 characters (else "truncated")
 RETENTION_DAYS = 7
 SELF_NODES = ("evidence_agent",)        # never log our own warnings back (a loop)
+CANCEL_LINE = re.compile(r"^\[Nav2CancelRequested\] commandId=(\S+) reason=([A-Z_]+)")
+HOLD_LINE = re.compile(r"^\[HoldReplan\] commandId=(\S+) (held .*)")
 _NUM = re.compile(r"[-+]?\d+(?:\.\d+)?")
 
 
@@ -61,6 +65,7 @@ class LogWatch:
     _sent: deque = field(default_factory=deque)          # wall times of stream events sent in the last minute
     _last_blackbox: float = -1e18
     suppressed: int = 0
+    _hold: tuple = ("", "")              # the last [HoldReplan] line: (command, why)
 
     def offer(self, line: LogLine) -> list[dict]:
         """One /rosout line. Returns the events to send now (stream and/or black box)."""
@@ -70,6 +75,10 @@ class LogWatch:
         while self.ring and line.at - self.ring[0].at > BLACKBOX_SECONDS:
             self.ring.popleft()
         out: list[dict] = []
+        if line.level == INFO and line.msg.startswith("["):
+            ev = self._key_line(line)
+            if ev is not None:
+                out.append(ev)
         if line.level >= WARN:
             ev = self._stream(line)
             if ev is not None:
@@ -79,6 +88,23 @@ class LogWatch:
             if bb is not None:
                 out.append(bb)
         return out
+
+    def _key_line(self, line: LogLine) -> Optional[dict]:
+        held = HOLD_LINE.match(line.msg)
+        if held is not None:
+            self._hold = (held.group(1), held.group(2)[:160])
+            return None
+        m = CANCEL_LINE.match(line.msg)
+        if m is None:
+            return None
+        command, reason = m.group(1), m.group(2)
+        payload = {"commandId": command, "reason": reason, "requestedBy": line.name}
+        if reason == "REPLAN" and self._hold[0] == command:
+            payload["detail"] = self._hold[1]
+            self._hold = ("", "")
+        why = f" ({payload['detail']})" if "detail" in payload else ""
+        return {"eventType": "nav2.cancel.requested", "category": "NAVIGATION", "severity": "INFO", "at": line.at,
+                "payload": payload, "message": f"{line.name} asked Nav2 to cancel the goal: {reason}{why}"}
 
     def _stream(self, line: LogLine) -> Optional[dict]:
         key = (line.name, _NUM.sub("#", line.msg)[:200])

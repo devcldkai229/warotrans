@@ -1,0 +1,98 @@
+{
+  "zones": [
+    {
+      "id": "b0545f68-fd3d-4e33-aa39-186c87aca136",
+      "code": "ZONE-SINGLE-OCCUPANCY---2",
+      "name": "Single-occupancy - 2",
+      "zone_type": "SINGLE_OCCUPANCY",
+      "max_speed": null,
+      "rings": [
+        [
+          [
+            1.096,
+            1.447
+          ],
+          [
+            1.918,
+            1.442
+          ],
+          [
+            1.931,
+            0.086
+          ],
+          [
+            1.091,
+            0.086
+          ],
+          [
+            1.096,
+            1.447
+          ]
+        ]
+      ]
+    },
+    {
+      "id": "eb01c0e2-0f60-4032-9bd4-d4546a12da4c",
+      "code": "ZONE-SINGLE-OCCUPANCY---4",
+      "name": "Single-occupancy - 4",
+      "zone_type": "SINGLE_OCCUPANCY",
+      "max_speed": null,
+      "rings": [
+        [
+          [
+            1.082,
+            0.043
+          ],
+          [
+            1.082,
+            -1.315
+          ],
+          [
+            2.031,
+            -1.315
+          ],
+          [
+            2.031,
+            0.064
+          ],
+          [
+            1.082,
+            0.043
+          ]
+        ]
+      ]
+    },
+    {
+      "id": "c97a20eb-b6af-4611-a1f6-f704b57d195c",
+      "code": "ZONE-SINGLE-OCCUPANCY---5",
+      "name": "Single-occupancy - 5",
+      "zone_type": "SINGLE_OCCUPANCY",
+      "max_speed": null,
+      "rings": [
+        [
+          [
+            2.712,
+            1.259
+          ],
+          [
+            3.429,
+            1.248
+          ],
+          [
+            3.436,
+            0.23
+          ],
+          [
+            2.712,
+            0.237
+          ],
+          [
+            2.712,
+            1.259
+          ]
+        ]
+      ]
+    }
+  ],
+  "enforcement": "NOT_SUPPORTED_STAGE2"
+}

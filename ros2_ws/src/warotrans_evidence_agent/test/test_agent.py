@@ -349,3 +349,59 @@ def test_a_segment_the_recorder_does_not_know_is_parked_and_the_newest_trip_goes
     up.pump(max_uploads=1)
     row = spool._q("SELECT next_attempt_at, last_error FROM segments WHERE segment_id LIKE '%000000000007'")[0]
     assert row[1].startswith("abandoned") and row[0] > 24 * 3600, "parked, not retried every few seconds"
+
+
+def test_a_stuck_video_file_does_not_hold_back_the_path_events_and_registrations(tmp_path, spool):
+    """2026-12-19: one 30 MB upload stuck for 235 s delayed everything both robots sent until their trips were over."""
+    import threading
+
+    api, stuck, release, puts = FakeApi(), threading.Event(), threading.Event(), []
+
+    def put(grant, path, bps):
+        stuck.set()
+        assert release.wait(10)
+        puts.append(path)
+
+    up = Uploader(spool, api, put=put, delete_uploaded=False, wall_ns=lambda: 1_763_348_400 * NS + 60 * NS)
+    spool.add_recording("k", 1_763_348_400 * NS, "boot", None, str(tmp_path), PROFILE)
+    spool.add_segment(segment(tmp_path, "k", 0, 0))
+    up.sync()
+    sender = threading.Thread(target=up.upload_pass, daemon=True)
+    sender.start()
+    assert stuck.wait(10)
+
+    spool.add_segment(segment(tmp_path, "k", 1, 10))
+    spool.enqueue("events", "run-1", [{"eventType": "nav.failed"}])
+    spool.enqueue("trajectory", "run-1", [{}, {}])
+    stats = up.sync()
+    assert stats["registered"] == 1 and stats["batches"] == 2 and puts == []
+
+    release.set()
+    sender.join(10)
+    assert len(puts) == 2 and spool.pending_upload_count() == 0   # the one registered meanwhile went up in the same pass
+
+
+def test_the_running_trip_is_sent_before_an_older_backlog_and_in_order(tmp_path, spool):
+    for key, start, first in (("old", 100, 0), ("new", 200, 10)):
+        spool.add_recording(key, start * NS, "boot", None, str(tmp_path), PROFILE)
+        spool.bind_recording(key, f"rec-{key}", "run-1")
+        for i in range(2):
+            spool.add_segment(segment(tmp_path, key, first + i))
+        spool.mark_registered([f"00000000-0000-0000-0000-{first + i:012d}" for i in range(2)])
+    puts = []
+    up = Uploader(spool, FakeApi(), put=lambda grant, path, bps: puts.append(os.path.basename(path)), delete_uploaded=False)
+    assert up.upload_pass(10) == 4
+    assert puts == ["new-10.avi", "new-11.avi", "old-0.avi", "old-1.avi"]
+
+
+def test_a_log_event_keeps_the_time_it_was_written_not_the_time_it_arrived(tmp_path, spool):
+    now = 1_797_664_790.0
+    c = core(tmp_path, spool, [], lambda: 1.0)
+    c._wall = lambda: int(now * 1e9)
+    c.on_active_run({"runId": "r1"})
+    c.state.events.clear()
+    for at in (now - 4.5, now + 30.0, now - 3600.0, None):     # late, from the future, absurdly old, not given
+        c.add_event("robot.log", "SYSTEM", "ERROR", at=at)
+    times = [e["occurredAtUtc"] for e in c.state.events]
+    from warotrans_evidence_agent.uploader import iso
+    assert times == [iso(int((now - 4.5) * 1e9)), iso(int(now * 1e9)), iso(int(now * 1e9)), iso(int(now * 1e9))]

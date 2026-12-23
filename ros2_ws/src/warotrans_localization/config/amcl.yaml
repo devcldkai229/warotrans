@@ -110,3 +110,15 @@ map_saver:
     save_map_timeout: 5.0
     free_thresh_default: 0.25
     occupied_thresh_default: 0.65
+
+# -----------------------------------------------------------------------------
+# Bond heartbeat (all lifecycle nodes that load this file)
+#   Nav2 default is 0.1 s. Every lifecycle node publishes on the one /bond topic
+#   and every bond subscriber receives all of them: ~28 nodes x 10 Hz = ~270 msg/s,
+#   delivered to ~28 subscribers. With 1.0 s, RBT-001 idle CPU went 73 % -> ~55 %
+#   (2026-12-14; the managers' own side stays 10 Hz). 1.0 s keeps crash detection inside
+#   the lifecycle managers' bond_timeout (4 s default, 25 s in navigation.launch.py).
+# -----------------------------------------------------------------------------
+/**:
+  ros__parameters:
+    bond_heartbeat_period: 1.0

@@ -142,3 +142,22 @@ def test_a_chassis_ahead_of_the_turning_centre_is_checked_where_it_is():
     # A wall 0.28 m behind the turning centre: the old centred box (rear 0.18) refused a 0.10 m backup, the real body does not.
     assert backup_blocking_points(centred, [(-0.28, 0.0)] * 5, 0.10) == 5
     assert backup_blocking_points(offset, [(-0.28, 0.0)] * 5, 0.10) == 0
+
+
+def test_scan_points_are_in_the_base_frame_and_drop_useless_returns():
+    from warotrans_fleet.recovery_guard import scan_points
+    pts = scan_points([1.0, float("inf"), 0.05, 9.0, 2.0], 0.15, 8.0, 0.0, math.pi / 2, 0.1, 0.0, math.pi)
+    assert pts == [pytest.approx((-0.9, 0.0)), pytest.approx((-1.9, 0.0))]
+
+
+def test_wait_until_never_waits_longer_than_its_timeout():
+    from warotrans_fleet.recovery_guard import wait_until
+    now = [0.0]
+
+    def sleep(dt: float) -> None:
+        now[0] += dt
+
+    assert wait_until(lambda: False, 0.5, 0.02, lambda: now[0], sleep) is False
+    assert now[0] == pytest.approx(0.5, abs=0.021)
+    assert wait_until(lambda: now[0] > 0.6, 0.5, 0.02, lambda: now[0], sleep) is True
+    assert wait_until(lambda: True, 0.0, 0.02, lambda: now[0], sleep) is True

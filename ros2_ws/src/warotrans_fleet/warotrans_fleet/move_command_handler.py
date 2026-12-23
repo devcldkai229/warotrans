@@ -95,6 +95,7 @@ _NAV2_PLANNER_ERROR_CODES = range(200, 300)
 
 _CANCEL_BY_BACKEND = "BACKEND"
 REASON_MOTION_HELD = "MOTION_HELD"
+REASON_MANUAL_RESCUE_ACTIVE = "MANUAL_RESCUE_ACTIVE"
 _CANCEL_BY_TIMEOUT = "TIMEOUT"
 _CANCEL_BY_CORRIDOR = "CORRIDOR"
 _CANCEL_BY_GRANT_LOSS = "GRANT_LOSS"
@@ -200,6 +201,7 @@ class MoveCommandHandler:
         arrival_settle_sec: float = 0.0,
         arrival_pose: Callable[[], Optional[tuple[float, float, float]]] = lambda: None,
         motion_hold_active: Callable[[], bool] = lambda: False,
+        manual_rescue_active: Callable[[], bool] = lambda: False,
         localization_refresh: Callable[[], None] = lambda: None,
         arrival_refine_xy_m: float = 0.05,
         arrival_refine_yaw_rad: float = 0.087,
@@ -232,6 +234,8 @@ class MoveCommandHandler:
         # of this robot, so it neither runs down timeoutSeconds nor uses up the traffic retries.
         self._traffic_wait_active = traffic_wait_active
         self._motion_hold_active = motion_hold_active
+        # MANUAL_RESCUE: a person drives the robot by hand; no goal is taken meanwhile.
+        self._manual_rescue_active = manual_rescue_active
         self._max_traffic_retries = int(max_traffic_retries)
         # Fault Injection Lab (NAV-01): returns a goal to send instead of the real one, or None. None in production.
         self.goal_rewrite: Optional[Callable[[], Optional[tuple[float, float]]]] = None
@@ -321,6 +325,8 @@ class MoveCommandHandler:
             # RB-03: after STOP nothing moves until RESUME, whoever asks.
             if self._motion_hold_active():
                 raise CommandRejected(REASON_MOTION_HELD, "robot holds all motion after STOP; send RESUME first")
+            if self._manual_rescue_active():
+                raise CommandRejected(REASON_MANUAL_RESCUE_ACTIVE, "a person drives the robot by hand (MANUAL_RESCUE); end it first")
             if self._traffic_mode == "active" and self._traffic_client is not None and parse_authority is not None:
                 return self._handle_active(command, session)
 

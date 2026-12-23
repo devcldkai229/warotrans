@@ -27,7 +27,19 @@ SRC="$HOME/ros2_ws/src"
 LOGS="$HOME/wt_logs"
 MOTORS="${MOTORS:-false}"
 EKF="${EKF:-true}"
-# Dual-robot lab: ROBOT_CODE=RBT-002 ROS_DOMAIN_ID=31 (and a second Pi / namespace).
+# Who this robot is: ROBOT_CODE and ROS_DOMAIN_ID in ~/.config/warotrans/rbt001.env (tools/rbt001.env.example; RBT-002
+# has rbt002.env). Order: the calling environment, then this file, then the defaults below. Only these two keys are
+# read: MOTORS and the like stay a deliberate choice of each start. restart keeps the last start's values, so after
+# editing the file run stop, then start.
+ROBOT_ENV="$HOME/.config/warotrans/rbt001.env"
+if [[ -f "$ROBOT_ENV" ]]; then
+  while IFS='=' read -r key value || [[ -n "$key" ]]; do
+    value="${value%$'\r'}"
+    case "$key" in
+      ROBOT_CODE|ROS_DOMAIN_ID) [[ -n "${!key:-}" ]] || printf -v "$key" '%s' "$value" ;;
+    esac
+  done < "$ROBOT_ENV"
+fi
 ROBOT_CODE="${ROBOT_CODE:-RBT-001}"
 # Evidence (camera recording during trips, uploads to the Recorder on the backend laptop, port 5095). CAMERA=false
 # leaves the camera off; the credential WARO_EVIDENCE_TOKEN comes from ~/.config/warotrans/evidence.env (never a repo).
